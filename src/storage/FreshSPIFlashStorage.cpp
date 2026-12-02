@@ -7,6 +7,8 @@
 #include <esp_err.h>
 #include <esp_flash_spi_init.h>
 #include <esp_vfs_fat.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
 #include <spi_flash_mmap.h>
 #endif
 
@@ -19,6 +21,7 @@ namespace {
 constexpr uint32_t FreshHzPerMHz = 1'000'000;
 constexpr size_t FreshPartitionLabelCapacity = 16;
 constexpr size_t FreshBlankProbeBytes = 4096;
+constexpr size_t FreshBlankProbeYieldBytes = 64 * 1024;
 
 bool useQuadIO(const FreshSPIFlashConfig &config) {
     return config.readMode == FreshSPIFlashReadMode::QuadIO;
@@ -300,6 +303,7 @@ FreshResult FreshSPIFlashStorage::inspectPartitionBlank(bool &blank) const {
 	}
 	std::array<uint8_t, FreshBlankProbeBytes> buffer{};
 	size_t offset = 0;
+	size_t bytesSinceDelay = 0;
 	while (offset < _partition->size) {
 		const size_t length = std::min(buffer.size(), static_cast<size_t>(_partition->size) - offset);
 		const esp_err_t read =
@@ -317,6 +321,13 @@ FreshResult FreshSPIFlashStorage::inspectPartitionBlank(bool &blank) const {
 			}
 		}
 		offset += length;
+		bytesSinceDelay += length;
+		if (bytesSinceDelay >= FreshBlankProbeYieldBytes) {
+			// A fully erased large partition can take seconds to inspect.
+			// Block for a tick so even lower-priority idle tasks can run.
+			vTaskDelay(1);
+			bytesSinceDelay = 0;
+		}
 	}
 	blank = true;
 	return FreshResult::success("SPI flash partition is erased");
