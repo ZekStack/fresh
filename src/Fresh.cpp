@@ -255,7 +255,8 @@ FreshResult Fresh::initWithStorage(
 			_storage.reset();
 		}
 		_models.clear();
-		_diagnostics = FreshDiagnostics();
+		// Keep startup diagnostics inspectable after rollback. A new accepted
+		// initialization attempt clears them before mounting storage.
 		_rootPath.clear();
 		_lifecycle = Lifecycle::Uninitialized;
 		_stopping = false;

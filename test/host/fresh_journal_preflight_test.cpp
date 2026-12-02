@@ -1,9 +1,11 @@
 #include <Fresh.h>
 #include <internal/FreshInternal.h>
+#include <internal/FreshMemory.h>
 
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -177,6 +179,110 @@ void testOversizeAtomicity(const std::string &path) {
     ok(restored.deinit(FreshDeinitOptions{.sync = false}), "close restored limits");
 }
 
+void testFailedInitDiagnostics(const std::string &path) {
+    Fresh db;
+    FreshConfig cfg = testConfig();
+    cfg.syncIntervalMS = 50;
+    ok(db.init("/diagnostics", cfg, std::make_unique<HostStorage>(path)), "init diagnostics");
+    auto items = db.createModel("Items");
+    auto other = db.createModel("Other");
+    ok(items, "create Items");
+    ok(other, "create Other");
+    // Establish the manifest and empty snapshots first. A forced sync after
+    // inserting the record would checkpoint it and remove the journal.
+    ok(db.forceSync(), "persist diagnostics models");
+    const auto before = db.diagnostics().syncSuccesses;
+    JsonDocument doc;
+    doc["_id"] = "persisted";
+    doc["value"] = 42;
+    ok(items.model.create(doc), "create persisted record");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (std::chrono::steady_clock::now() < deadline &&
+           db.diagnostics().syncSuccesses <= before) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(db.diagnostics().syncSuccesses > before, "diagnostics journal was not synced");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close diagnostics fixture");
+    size_t nonemptyJournals = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(
+             std::filesystem::path(path) / "diagnostics" / "models")) {
+        const auto journal = entry.path() / FreshJournalFile;
+        if (std::filesystem::is_regular_file(journal) && std::filesystem::file_size(journal) > 0) {
+            ++nonemptyJournals;
+        }
+    }
+    check(nonemptyJournals == 1, "expected exactly one persisted journal for fault injection");
+
+    FreshTestConfigureAllocationFailure(1, FreshAllocationCategory::JournalPayload);
+    const auto failed = db.init("/diagnostics", cfg, std::make_unique<HostStorage>(path));
+    const auto matchingCalls = FreshTestMatchingAllocationCount();
+    FreshTestResetAllocationFailure();
+    check(matchingCalls == 1, "journal allocation fault was not reached");
+    check(!failed && failed.status == FreshStatus::CorruptData,
+          "journal allocation failure did not fail init");
+    check(failed.message.find("Items") != std::string::npos &&
+          failed.message.find("journal [out of memory]") != std::string::npos,
+          "init error lost model name or underlying journal status");
+    const auto diagnostics = db.diagnostics();
+    check(diagnostics.modelLoads.size() == 2 && diagnostics.degradedModelCount == 1,
+          "failed init lost per-model diagnostics");
+    std::string storageId;
+    for (const auto &info : diagnostics.modelLoads) {
+        if (info.modelName == "Items") {
+            check(info.status == FreshLoadStatus::FailedToLoad && info.degraded &&
+                  info.snapshotStatus == FreshStatus::Ok &&
+                  info.journalStatus == FreshStatus::OutOfMemory &&
+                  !info.journalMessage.empty() && !info.storageId.empty(),
+                  "journal allocation failure details missing");
+            check(failed.message.find(info.storageId) != std::string::npos &&
+                  failed.message.find(info.journalMessage) != std::string::npos,
+                  "init message lost storage ID or original error");
+            storageId = info.storageId;
+        } else {
+            check(info.modelName == "Other" && !info.degraded,
+                  "healthy model diagnostics lost");
+        }
+    }
+    check(!storageId.empty(), "missing failed model diagnostic");
+
+    // A retry on the same instance must reset stale diagnostics and load data.
+    ok(db.init("/diagnostics", cfg, std::make_unique<HostStorage>(path)), "retry diagnostics");
+    const auto retried = db.diagnostics();
+    check(retried.modelLoads.size() == 2 && retried.degradedModelCount == 0,
+          "retry retained stale diagnostics");
+    auto persisted = db.model("Items").findById("persisted");
+    ok(persisted, "read persisted record after retry");
+    check((persisted.doc["value"] | 0) == 42, "failed init changed data");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close retry");
+
+    // A corrupt snapshot with no journal is also fatal. Create the fixture
+    // directly to avoid depending on the snapshot scheduling policy.
+    const auto modelPath = std::filesystem::path(path) / "diagnostics" / "models" / storageId;
+    std::filesystem::remove(modelPath / FreshJournalFile);
+    std::filesystem::remove(modelPath / "snapshot.a.msgpack");
+    std::filesystem::remove(modelPath / "snapshot.b.msgpack");
+    {
+        std::ofstream corrupt(modelPath / "snapshot.a.msgpack", std::ios::binary);
+        corrupt << "invalid snapshot";
+        check(static_cast<bool>(corrupt), "could not create corrupt snapshot fixture");
+    }
+    const auto corrupt = db.init("/diagnostics", cfg, std::make_unique<HostStorage>(path));
+    check(!corrupt && corrupt.message.find("snapshot [corrupt data]") != std::string::npos &&
+          corrupt.message.find("journal not found") != std::string::npos,
+          "corrupt snapshot init error missing stage details");
+    const auto corruptDiagnostics = db.diagnostics();
+    check(corruptDiagnostics.degradedModelCount == 1, "corrupt snapshot diagnostic missing");
+    for (const auto &info : corruptDiagnostics.modelLoads) {
+        if (info.modelName == "Items") {
+            check(info.snapshotStatus == FreshStatus::CorruptData &&
+                  info.journalStatus == FreshStatus::Ok &&
+                  info.journalMessage == "journal not found" &&
+                  info.status == FreshLoadStatus::FailedToLoad,
+                  "corrupt snapshot and missing journal results not distinguished");
+        }
+    }
+}
+
 void testSequenceChecks() {
     FreshPendingRecord record;
     record.sequence = 1;
@@ -248,6 +354,7 @@ int main(int argc, char **argv) {
         testMutations((root / "mutations").string());
         testOversizeAtomicity((root / "limits").string());
         testBackgroundSync((root / "background").string());
+        testFailedInitDiagnostics((root / "diagnostics").string());
         std::cout << "Fresh journal preflight host regression: PASS\n";
         return 0;
     } catch (const std::exception &error) {

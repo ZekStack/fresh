@@ -291,6 +291,12 @@ struct FreshModelLoadInfo {
 	FreshLoadStatus status = FreshLoadStatus::LoadedOk;
 	bool degraded = false;
 	std::string message;
+	// Underlying load results, including errors hidden by recovery classification.
+	std::string storageId;
+	FreshStatus snapshotStatus = FreshStatus::Ok;
+	std::string snapshotMessage;
+	FreshStatus journalStatus = FreshStatus::Ok;
+	std::string journalMessage;
 };
 
 struct FreshDiagnostics {
@@ -533,6 +539,8 @@ class Fresh {
 	FreshStorageAccess storage();
 	FreshStorageInfo storageInfo() const;
 	FreshResult storageInfo(FreshStorageInfo &result) const;
+	// Startup model diagnostics remain available after a failed initialization
+	// until the next initialization attempt reaches storage setup.
 	FreshDiagnostics diagnostics() const;
 	FreshResult collectGarbage(FreshGarbageCollectionResult &result);
 
@@ -654,7 +662,7 @@ class Fresh {
 	FreshResult applyRecord(const std::shared_ptr<FreshModel::State> &state, const FreshPendingRecord &record);
 	FreshResult loadSnapshot(const std::shared_ptr<FreshModel::State> &state);
 	FreshResult loadJournal(const std::shared_ptr<FreshModel::State> &state);
-	FreshResult loadModel(const std::shared_ptr<FreshModel::State> &state);
+	FreshResult loadModel(const std::shared_ptr<FreshModel::State> &state, FreshModelLoadInfo &info);
 	FreshResult syncDirty(bool force);
 	FreshResult syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadWork);
 
