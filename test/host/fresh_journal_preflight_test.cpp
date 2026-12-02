@@ -182,21 +182,42 @@ void testOversizeAtomicity(const std::string &path) {
 void testFailedInitDiagnostics(const std::string &path) {
     Fresh db;
     FreshConfig cfg = testConfig();
+    cfg.syncIntervalMS = 50;
     ok(db.init("/diagnostics", cfg, std::make_unique<HostStorage>(path)), "init diagnostics");
     auto items = db.createModel("Items");
     auto other = db.createModel("Other");
     ok(items, "create Items");
     ok(other, "create Other");
+    // Establish the manifest and empty snapshots first. A forced sync after
+    // inserting the record would checkpoint it and remove the journal.
+    ok(db.forceSync(), "persist diagnostics models");
+    const auto before = db.diagnostics().syncSuccesses;
     JsonDocument doc;
     doc["_id"] = "persisted";
     doc["value"] = 42;
     ok(items.model.create(doc), "create persisted record");
-    ok(db.forceSync(), "persist diagnostics fixture");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (std::chrono::steady_clock::now() < deadline &&
+           db.diagnostics().syncSuccesses <= before) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(db.diagnostics().syncSuccesses > before, "diagnostics journal was not synced");
     ok(db.deinit(FreshDeinitOptions{.sync = false}), "close diagnostics fixture");
+    size_t nonemptyJournals = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(
+             std::filesystem::path(path) / "diagnostics" / "models")) {
+        const auto journal = entry.path() / FreshJournalFile;
+        if (std::filesystem::is_regular_file(journal) && std::filesystem::file_size(journal) > 0) {
+            ++nonemptyJournals;
+        }
+    }
+    check(nonemptyJournals == 1, "expected exactly one persisted journal for fault injection");
 
     FreshTestConfigureAllocationFailure(1, FreshAllocationCategory::JournalPayload);
     const auto failed = db.init("/diagnostics", cfg, std::make_unique<HostStorage>(path));
+    const auto matchingCalls = FreshTestMatchingAllocationCount();
     FreshTestResetAllocationFailure();
+    check(matchingCalls == 1, "journal allocation fault was not reached");
     check(!failed && failed.status == FreshStatus::CorruptData,
           "journal allocation failure did not fail init");
     check(failed.message.find("Items") != std::string::npos &&
