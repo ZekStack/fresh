@@ -685,7 +685,8 @@ FreshResult Fresh::readManifest() {
 
 	JsonArrayConst modelsArray = manifestSlot.payload["models"].as<JsonArrayConst>();
 	std::set<std::string> storageIds;
-	bool failed = false;
+	size_t failedCount = 0;
+	size_t firstFailedIndex = 0;
 	for (JsonObjectConst modelObject : modelsArray) {
 		const char *name = modelObject["name"] | "";
 		const char *storageId = modelObject["storageId"] | "";
@@ -702,26 +703,36 @@ FreshResult Fresh::readManifest() {
 		state->storageId = storageId;
 		state->type = FreshModelTypeFromString(type);
 		_models[state->name] = state;
-		FreshResult loadResult = loadModel(state);
-		FreshLoadStatus loadStatus = loadResult ? FreshLoadStatusFromResult(loadResult)
-		                                       : FreshLoadStatus::FailedToLoad;
 		FreshModelLoadInfo info;
 		info.modelName = state->name;
 		info.modelType = state->type;
+		info.storageId = state->storageId;
+		FreshResult loadResult = loadModel(state, info);
+		FreshLoadStatus loadStatus = loadResult ? FreshLoadStatusFromResult(loadResult)
+		                                       : FreshLoadStatus::FailedToLoad;
 		info.status = loadStatus;
 		info.degraded = loadStatus != FreshLoadStatus::LoadedOk;
 		info.message = loadResult.message;
-		_diagnostics.modelLoads.push_back(info);
 		if (info.degraded) {
 			_diagnostics.degradedModelCount++;
 		}
 		if (!loadResult || loadStatus == FreshLoadStatus::FailedToLoad) {
-			failed = true;
+			if (failedCount == 0) firstFailedIndex = _diagnostics.modelLoads.size();
+			failedCount++;
 		}
+		_diagnostics.modelLoads.push_back(std::move(info));
 	}
 
-	if (failed) {
-		return FreshResult::failure(FreshStatus::CorruptData, "failed to load one or more models");
+	if (failedCount != 0) {
+		// Keep the returned message actionable even for callers that only log
+		// init().message. Full results for every model remain in diagnostics().
+		const auto &first = _diagnostics.modelLoads[firstFailedIndex];
+		std::string message = "failed to load " + std::to_string(failedCount) +
+		    " model(s); first: '" + first.modelName + "' (storage ID: " + first.storageId +
+		    "); snapshot [" + statusToString(first.snapshotStatus) + "]: " +
+		    first.snapshotMessage + "; journal [" + statusToString(first.journalStatus) +
+		    "]: " + first.journalMessage;
+		return FreshResult::failure(FreshStatus::CorruptData, message.c_str());
 	}
 	if (_diagnostics.degradedModelCount > 0) {
 		return FreshResult::success("manifest loaded with recovered models", _diagnostics.degradedModelCount);
@@ -1085,12 +1096,18 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state) 
 	);
 }
 
-FreshResult Fresh::loadModel(const std::shared_ptr<FreshModel::State> &state) {
+FreshResult Fresh::loadModel(
+    const std::shared_ptr<FreshModel::State> &state, FreshModelLoadInfo &info
+) {
 	FreshResult snapshotResult = loadSnapshot(state);
 	const bool snapshotFailed = !snapshotResult;
 	FreshResult journalResult = loadJournal(state);
 	const bool journalFailed = !journalResult;
-	const std::string journalMessage = journalResult.message;
+	info.snapshotStatus = snapshotResult.status;
+	info.snapshotMessage = snapshotResult.message;
+	info.journalStatus = journalResult.status;
+	info.journalMessage = journalResult.message;
+	const std::string &journalMessage = journalResult.message;
 
 	FreshLoadStatus status = FreshLoadStatus::LoadedOk;
 	const char *message = "model loaded";
