@@ -15,7 +15,26 @@ ROOT = Path(__file__).resolve().parents[1]
 JSON = Path(os.environ.get("ARDUINOJSON_DIR", ROOT / ".ci/ArduinoJson/src"))
 
 
+def verify_blank_probe_contract() -> None:
+    """The host build cannot execute ESP-IDF SPI flash operations."""
+    source = (ROOT / "src/storage/FreshSPIFlashStorage.cpp").read_text(encoding="utf-8")
+    probe = source.split("FreshSPIFlashStorage::inspectPartitionBlank(", 1)[1].split(
+        "FreshSPIFlashStorage::mountFilesystem(", 1
+    )[0]
+    assert "FreshBlankProbeYieldBytes = 64 * 1024" in source
+    assert "while (offset < _partition->size)" in probe
+    assert probe.index("esp_partition_read(") < probe.index("if (read != ESP_OK)")
+    assert probe.index("if (read != ESP_OK)") < probe.index("buffer[index] != 0xFF")
+    assert probe.index("buffer[index] != 0xFF") < probe.index("offset += length;")
+    assert probe.index("bytesSinceDelay += length;") < probe.index(
+        "if (bytesSinceDelay >= FreshBlankProbeYieldBytes)"
+    )
+    assert probe.index("vTaskDelay(1);") < probe.index("bytesSinceDelay = 0;", probe.index("vTaskDelay(1);"))
+    assert probe.index("vTaskDelay(1);") < probe.index("blank = true;")
+
+
 def main() -> None:
+    verify_blank_probe_contract()
     if not (JSON / "ArduinoJson.h").is_file():
         raise SystemExit(f"Missing ArduinoJson v7.4.3 headers: {JSON}")
 
