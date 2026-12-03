@@ -564,8 +564,17 @@ void Fresh::syncTaskThunk(void *arg) {
 }
 
 void Fresh::syncLoop() {
+	BackgroundSync background;
+	uint32_t retryStarted = 0;
+	uint32_t retryDelayMs = 0;
+	const uint32_t maxRetryDelayMs = std::max(_config.syncIntervalMS, 60000U);
 	while (true) {
-		ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(_config.syncIntervalMS));
+		uint32_t waitMs = background.moreWork ? 1U : _config.syncIntervalMS;
+		if (retryDelayMs != 0) {
+			const uint32_t elapsedMs = static_cast<uint32_t>(millis()) - retryStarted;
+			waitMs = retryDelayMs > elapsedMs ? retryDelayMs - elapsedMs : 1U;
+		}
+		ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(waitMs)));
 		bool force = false;
 		{
 			FreshLock lock(*_mutex);
@@ -573,7 +582,19 @@ void Fresh::syncLoop() {
 			force = _forceSyncRequested;
 			_forceSyncRequested = false;
 		}
-		syncDirty(force);
+		if (force || static_cast<uint32_t>(millis()) - retryStarted >= retryDelayMs) {
+			const FreshResult result = syncDirty(force, &background);
+			if (result) {
+				retryDelayMs = 0;
+			} else {
+				retryStarted = static_cast<uint32_t>(millis());
+				retryDelayMs = retryDelayMs == 0
+				                   ? _config.syncIntervalMS
+				                   : static_cast<uint32_t>(std::min<uint64_t>(
+				                         2ULL * retryDelayMs, maxRetryDelayMs
+				                     ));
+			}
+		}
 		runBackupIfRequested();
 		{
 			FreshLock lock(*_mutex);

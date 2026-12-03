@@ -663,8 +663,14 @@ class Fresh {
 	FreshResult loadSnapshot(const std::shared_ptr<FreshModel::State> &state);
 	FreshResult loadJournal(const std::shared_ptr<FreshModel::State> &state);
 	FreshResult loadModel(const std::shared_ptr<FreshModel::State> &state, FreshModelLoadInfo &info);
-	FreshResult syncDirty(bool force);
-	FreshResult syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadWork);
+	struct BackgroundSync {
+		std::string afterModel;
+		bool moreWork = false;
+	};
+	FreshResult syncDirty(bool force, BackgroundSync *background = nullptr);
+	FreshResult syncDirtyImpl(
+	    bool force, FreshSyncReport &report, bool &hadWork, BackgroundSync *background
+	);
 
 	bool backupWriteByte(uint8_t byte);
 	void runBackupIfRequested();
