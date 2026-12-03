@@ -33,6 +33,17 @@ void FreshTestInjectDurableVerificationFailure() {
 
 namespace {
 
+constexpr size_t FreshBackgroundJournalRecords = 16;
+constexpr size_t FreshBackgroundJournalBytes = 32 * 1024;
+constexpr size_t FreshBackgroundYieldItems = 16;
+
+void FreshPaceBackgroundSync(bool background, size_t &items) {
+	if (background && ++items == FreshBackgroundYieldItems) {
+		vTaskDelay(1);
+		items = 0;
+	}
+}
+
 struct FreshJournalSyncRecord {
 	FreshJournalSyncRecord() = default;
 	FreshJournalSyncRecord(const FreshJournalSyncRecord &) = delete;
@@ -501,12 +512,15 @@ FreshResult FreshWriteSnapshotBatch(
 FreshModelSyncResult FreshWriteActiveModelBatch(
     const FreshModelSyncBatch &batch,
     FreshSyncReport &report,
-    size_t maxJournalRecordBytes
+    size_t maxJournalRecordBytes,
+    bool background
 ) {
 	FreshModelSyncResult result;
 	result.result = FreshResult::success("model synced");
+	size_t writtenItems = 0;
 
 	for (const FreshJournalSyncRecord &record : batch.records) {
+		FreshPaceBackgroundSync(background, writtenItems);
 		report.stage = FreshSyncStage::JournalWrite;
 		report.payload = FreshSyncPayload::Journal;
 		report.modelName = batch.name;
@@ -1173,7 +1187,8 @@ FreshResult Fresh::recordToJson(const FreshPendingRecord &record, JsonDocument &
 	return FreshResult::success("journal record constructed");
 }
 
-FreshResult Fresh::syncDirty(bool force) {
+FreshResult Fresh::syncDirty(bool force, BackgroundSync *background) {
+	if (background != nullptr) background->moreWork = false;
 	// Preserve the pre-existing shutdown/format barrier through callback dispatch.
 	// Application callbacks must not invoke blocking persistence operations.
 	FreshLock completionBarrier(*_syncMutex);
@@ -1182,7 +1197,7 @@ FreshResult Fresh::syncDirty(bool force) {
 	}
 	FreshSyncReport report;
 	bool hadWork = false;
-	FreshResult result = syncDirtyImpl(force, report, hadWork);
+	FreshResult result = syncDirtyImpl(force, report, hadWork, background);
 	if (hadWork || !result) {
 		report.status = result.status;
 		// Do not introduce an extra string allocation while reporting OutOfMemory.
@@ -1195,7 +1210,9 @@ FreshResult Fresh::syncDirty(bool force) {
 	return result;
 }
 
-FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadWork) {
+FreshResult Fresh::syncDirtyImpl(
+    bool force, FreshSyncReport &report, bool &hadWork, BackgroundSync *background
+) {
 	if (!_storage || !_storage->isMounted()) {
 		return FreshResult::failure(FreshStatus::StorageUnavailable, "storage is unavailable");
 	}
@@ -1210,6 +1227,7 @@ FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadW
 	uint32_t manifestEpoch = 0;
 	size_t manifestPayloadBytes = 0;
 	size_t requiredBytes = 0;
+	size_t preparedItems = 0;
 	std::vector<FreshModelSyncBatch> activeBatches;
 	std::vector<FreshModelSyncBatch> droppedBatches;
 	{
@@ -1315,11 +1333,21 @@ FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadW
 			}
 		}
 
-		for (const auto &entry : _models) {
+		// Commit a changed manifest only after all referenced models are durable.
+		const bool paged = background != nullptr && !force && !shouldWriteManifest;
+		auto nextModel = paged ? _models.upper_bound(background->afterModel) : _models.begin();
+		for (size_t visited = 0; visited < _models.size(); ++visited) {
+			if (nextModel == _models.end()) nextModel = _models.begin();
+			const auto &entry = *nextModel++;
 			const auto &state = entry.second;
 			if (!state->dirty && state->pending.empty() && !state->snapshotRequired) {
 				continue;
 			}
+			if (paged && (!activeBatches.empty() || !droppedBatches.empty())) {
+				background->moreWork = true;
+				break;
+			}
+			if (paged) background->afterModel = entry.first;
 			report.stage = FreshSyncStage::Preflight;
 			report.payload = FreshSyncPayload::None;
 			report.modelName = state->name;
@@ -1347,6 +1375,8 @@ FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadW
 
 			size_t pendingBytes = 0;
 			for (const FreshPendingRecord &pending : state->pending) {
+				if (paged && batch.records.size() == FreshBackgroundJournalRecords) break;
+				FreshPaceBackgroundSync(background != nullptr, preparedItems);
 				// Identify the journal payload before JSON construction can fail.
 				report.stage = FreshSyncStage::Preflight;
 				report.payload = FreshSyncPayload::Journal;
@@ -1370,6 +1400,12 @@ FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadW
 				);
 				if (!sizeResult) {
 					return sizeResult;
+				}
+				// An individually valid oversized record can be the only record in a page.
+				if (paged && !batch.records.empty() &&
+				    (pendingBytes >= FreshBackgroundJournalBytes ||
+				     recordBytes > FreshBackgroundJournalBytes - pendingBytes)) {
+					break;
 				}
 				FreshJournalSyncRecord record;
 				record.sequence = pending.sequence;
@@ -1399,7 +1435,10 @@ FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadW
 				batch.records.push_back(std::move(record));
 			}
 
-			batch.writeSnapshot =
+			const bool recordsRemain = batch.records.size() < state->pending.size();
+			if (paged && recordsRemain) background->moreWork = true;
+			// A checkpoint represents the complete state through lastSequence.
+			batch.writeSnapshot = !recordsRemain && (
 			    force || state->snapshotRequired ||
 			    FreshShouldCheckpointRecords(
 			        state->recordsSinceSnapshot,
@@ -1410,7 +1449,8 @@ FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadW
 			        state->bytesSinceSnapshot,
 			        pendingBytes,
 			        _config.snapshotBytesThreshold
-			    );
+			    )
+			);
 			if (batch.writeSnapshot) {
 				// Identify the snapshot payload before JSON construction can fail.
 				report.stage = FreshSyncStage::Preflight;
@@ -1470,6 +1510,7 @@ FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadW
 				if (!jsonResult) return jsonResult;
 				if (batch.type == FreshModelType::Stream) {
 					for (const JsonDocument &streamEntry : state->streamEntries) {
+						FreshPaceBackgroundSync(background != nullptr, preparedItems);
 						jsonResult = FreshJsonAdd(
 						    records,
 						    streamEntry.as<JsonVariantConst>(),
@@ -1480,6 +1521,7 @@ FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadW
 					}
 				} else {
 					for (const auto &docEntry : state->docs) {
+						FreshPaceBackgroundSync(background != nullptr, preparedItems);
 						jsonResult = FreshJsonAdd(
 						    records,
 						    docEntry.second.as<JsonVariantConst>(),
@@ -1539,7 +1581,9 @@ FreshResult Fresh::syncDirtyImpl(bool force, FreshSyncReport &report, bool &hadW
 
 	// Active storage is made durable before a manifest can point at it.
 	for (const FreshModelSyncBatch &batch : activeBatches) {
-		FreshModelSyncResult syncResult = FreshWriteActiveModelBatch(batch, report, _config.maxJournalRecordBytes);
+		FreshModelSyncResult syncResult = FreshWriteActiveModelBatch(
+		    batch, report, _config.maxJournalRecordBytes, background != nullptr
+		);
 		{
 			FreshLock lock(*_mutex);
 			auto state = std::static_pointer_cast<FreshModel::State>(batch.state);

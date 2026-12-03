@@ -341,6 +341,50 @@ void testBackgroundSync(const std::string &path) {
     ok(restored.deinit(FreshDeinitOptions{.sync = false}), "background close");
 }
 
+void testBackgroundJournalPages(const std::string &path) {
+    Fresh db;
+    FreshConfig cfg = testConfig();
+    cfg.syncIntervalMS = 350;
+    cfg.snapshotRecordThreshold = 32;
+    ok(db.init("/journal-pages", cfg, std::make_unique<HostStorage>(path)), "init journal pages");
+    auto first = db.createModel("First");
+    auto second = db.createModel("Second");
+    ok(first, "create First");
+    ok(second, "create Second");
+    ok(db.flush(), "publish model manifest");
+    const auto before = db.diagnostics().syncSuccesses;
+
+    const std::string payload(2600, 'x');
+    for (unsigned index = 0; index < 36; ++index) {
+        JsonDocument doc;
+        const std::string id = "item-" + std::to_string(index);
+        doc["_id"] = id;
+        doc["value"] = payload;
+        ok(first.model.create(doc), "enqueue First record");
+    }
+    JsonDocument trailing;
+    trailing["_id"] = "other";
+    ok(second.model.create(trailing), "enqueue Second record");
+
+    // 32 KiB pages fit at most 12 of these records, plus a pass for Second.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (std::chrono::steady_clock::now() < deadline &&
+           db.diagnostics().syncSuccesses < before + 4) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(db.diagnostics().syncSuccesses >= before + 4, "journal was not synced in pages");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close journal pages");
+
+    Fresh restored;
+    ok(restored.init("/journal-pages", cfg, std::make_unique<HostStorage>(path)), "reopen pages");
+    for (unsigned index = 0; index < 36; ++index) {
+        const std::string id = "item-" + std::to_string(index);
+        ok(restored.model("First").findById(id.c_str()), "reload First record");
+    }
+    ok(restored.model("Second").findById("other"), "reload Second record");
+    ok(restored.deinit(FreshDeinitOptions{.sync = false}), "close restored pages");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -354,6 +398,7 @@ int main(int argc, char **argv) {
         testMutations((root / "mutations").string());
         testOversizeAtomicity((root / "limits").string());
         testBackgroundSync((root / "background").string());
+        testBackgroundJournalPages((root / "journal-pages").string());
         testFailedInitDiagnostics((root / "diagnostics").string());
         std::cout << "Fresh journal preflight host regression: PASS\n";
         return 0;
