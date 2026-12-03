@@ -252,6 +252,7 @@ Regression sketches are compiled in CI but require manual execution on hardware.
 - [v0.3.1 release notes](docs/release-notes-0.3.1.md)
 - [v0.3.2 release notes](docs/release-notes-0.3.2.md)
 - [v0.3.3-rc.1 release notes](docs/release-notes-0.3.3-rc.1.md)
+- [v0.3.3 release notes](docs/release-notes-0.3.3.md)
 
 ## Compatibility
 
@@ -269,7 +270,7 @@ Regression sketches are compiled in CI but require manual execution on hardware.
 
 Fresh is not intended for large datasets, high-frequency telemetry, SQL-style queries, multi-device concurrency, or data that must be durable after every public mutation.
 
-Automatic SD hot-swap recovery, automatic remount, and multiple simultaneously managed volumes are not part of v0.3.3-rc.1.
+Automatic SD hot-swap recovery, automatic remount, and multiple simultaneously managed volumes are not part of v0.3.3.
 
 ## License
 
