@@ -567,7 +567,7 @@ void Fresh::syncLoop() {
 	BackgroundSync background;
 	uint32_t retryStarted = 0;
 	uint32_t retryDelayMs = 0;
-	const uint32_t maxRetryDelayMs = std::max(_config.syncIntervalMS, 60000U);
+	const uint32_t maxRetryDelayMs = std::max<uint32_t>(_config.syncIntervalMS, 60000U);
 	while (true) {
 		uint32_t waitMs = background.moreWork ? 1U : _config.syncIntervalMS;
 		if (retryDelayMs != 0) {
