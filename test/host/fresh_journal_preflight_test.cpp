@@ -458,6 +458,8 @@ void testCheckpointDoesNotBlockCreates(const std::string &path) {
 void testOversizedCheckpointKeepsJournalsMoving(const std::string &path) {
     Fresh db;
     FreshConfig cfg = testConfig();
+    cfg.maxDocumentBytes = 256;
+    cfg.maxJournalRecordBytes = 512;
     cfg.maxSnapshotBytes = 512;
     ok(db.init("/large-checkpoint", cfg, std::make_unique<HostStorage>(path)), "init large checkpoint");
     auto large = db.createModel("Large");

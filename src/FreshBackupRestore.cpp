@@ -605,7 +605,7 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 			    }
 		    }
 		    if (type == FreshModelType::Stream) {
-			    currentModel->streamEntries.push_back(std::move(document));
+			    currentModel->streamEntries.emplace_back(std::move(document));
 		    } else {
 			    const char *id = document["_id"] | "";
 			    currentModel->docs[id] = std::move(document);
