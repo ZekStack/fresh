@@ -1,8 +1,11 @@
 #include <Fresh.h>
 #include <internal/FreshInternal.h>
 #include <internal/FreshMemory.h>
+#include <internal/FreshPersistenceTesting.h>
 
 #include <chrono>
+#include <condition_variable>
+#include <future>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -385,6 +388,137 @@ void testBackgroundJournalPages(const std::string &path) {
     ok(restored.deinit(FreshDeinitOptions{.sync = false}), "close restored pages");
 }
 
+void createRecord(FreshModel &model, const std::string &id, size_t bytes = 0) {
+    JsonDocument document;
+    document["_id"] = id;
+    document["payload"] = std::string(bytes, 'x');
+    ok(model.create(document), id.c_str());
+}
+
+std::mutex checkpointMutex;
+std::condition_variable checkpointCondition;
+bool checkpointEntered = false;
+bool checkpointReleased = false;
+
+void pauseCheckpoint() {
+    std::unique_lock lock(checkpointMutex);
+    checkpointEntered = true;
+    checkpointCondition.notify_all();
+    checkpointCondition.wait_for(lock, std::chrono::seconds(10), [] {
+        return checkpointReleased;
+    });
+}
+
+void testCheckpointDoesNotBlockCreates(const std::string &path) {
+    Fresh db;
+    FreshConfig cfg = testConfig();
+    cfg.syncIntervalMS = 100;
+    cfg.snapshotRecordThreshold = 1;
+    ok(db.init("/checkpoint", cfg, std::make_unique<HostStorage>(path)), "init checkpoint");
+    auto first = db.createModel("First");
+    auto second = db.createModel("Second");
+    ok(first, "create First");
+    ok(second, "create Second");
+    ok(db.flush(), "publish checkpoint baselines");
+
+    FreshTestBeforeCheckpoint(pauseCheckpoint);
+    createRecord(first.model, "checkpointed");
+    {
+        std::unique_lock lock(checkpointMutex);
+        const bool reached = checkpointCondition.wait_for(lock, std::chrono::seconds(5), [] {
+            return checkpointEntered;
+        });
+        if (!reached) {
+            checkpointReleased = true;
+            FreshTestBeforeCheckpoint(nullptr);
+        }
+        check(reached, "background checkpoint did not start");
+    }
+    auto created = std::async(std::launch::async, [&] {
+        createRecord(second.model, "independent");
+        createRecord(first.model, "after-cutoff");
+    });
+    const auto status = created.wait_for(std::chrono::seconds(2));
+    {
+        std::lock_guard lock(checkpointMutex);
+        checkpointReleased = true;
+    }
+    checkpointCondition.notify_all();
+    created.get();
+    check(status == std::future_status::ready, "checkpoint blocked a concurrent create");
+    ok(db.flush(), "sync records accepted during checkpoint");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close checkpoint");
+    ok(db.init("/checkpoint", cfg, std::make_unique<HostStorage>(path)), "reopen checkpoint");
+    ok(db.model("First").findById("checkpointed"), "read checkpointed record");
+    ok(db.model("First").findById("after-cutoff"), "replay concurrent First record");
+    ok(db.model("Second").findById("independent"), "replay independent Second record");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close restored checkpoint");
+}
+
+void testOversizedCheckpointKeepsJournalsMoving(const std::string &path) {
+    Fresh db;
+    FreshConfig cfg = testConfig();
+    cfg.maxSnapshotBytes = 512;
+    ok(db.init("/large-checkpoint", cfg, std::make_unique<HostStorage>(path)), "init large checkpoint");
+    auto large = db.createModel("Large");
+    auto other = db.createModel("Other");
+    ok(large, "create Large");
+    ok(other, "create Other");
+    ok(db.flush(), "publish large checkpoint baselines");
+    for (int index = 0; index < 8; ++index) {
+        createRecord(large.model, "large-" + std::to_string(index), 120);
+    }
+    createRecord(other.model, "other");
+    const auto result = db.forceSync();
+    check(!result && result.status == FreshStatus::SizeLimitExceeded, "oversized checkpoint did not fail");
+    const auto failure = db.diagnostics().lastSyncFailure;
+    check(failure.modelName == "Large" && failure.payload == FreshSyncPayload::Snapshot &&
+          failure.actualBytes > cfg.maxSnapshotBytes && !failure.attemptedWrite,
+          "oversized checkpoint diagnostics lost model or size");
+    createRecord(large.model, "after-failure");
+    ok(db.flush(), "drain journal after compaction failure");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close large checkpoint");
+    ok(db.init("/large-checkpoint", cfg, std::make_unique<HostStorage>(path)), "reopen large checkpoint");
+    for (int index = 0; index < 8; ++index) {
+        ok(db.model("Large").findById("large-" + std::to_string(index)), "replay oversized model");
+    }
+    ok(db.model("Large").findById("after-failure"), "replay after failed checkpoint");
+    ok(db.model("Other").findById("other"), "replay independent model after failed checkpoint");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close restored large checkpoint");
+}
+
+void testTornJournalIsRepairedBeforeAppend(const std::string &path) {
+    Fresh db;
+    FreshConfig cfg = testConfig();
+    ok(db.init("/torn-journal", cfg, std::make_unique<HostStorage>(path)), "init torn journal");
+    auto first = db.createModel("First");
+    auto other = db.createModel("Other");
+    ok(first, "create First");
+    ok(other, "create Other");
+    ok(db.flush(), "publish torn journal baselines");
+    createRecord(first.model, "durable-prefix");
+    ok(db.flush(), "sync prefix before torn journal");
+    createRecord(first.model, "torn");
+    createRecord(other.model, "independent");
+    FreshTestInjectPartialJournalWrite();
+    auto result = db.flush();
+    check(!result && result.status == FreshStatus::FileSystemError, "partial journal write was accepted");
+    const auto failure = db.diagnostics().lastSyncFailure;
+    check(failure.modelName == "First" && failure.stage == FreshSyncStage::JournalWrite &&
+          failure.attemptedWrite, "partial journal failure could not be identified");
+    createRecord(first.model, "captured-by-repair");
+    ok(db.flush(), "repair journal with verified snapshot");
+    createRecord(first.model, "after-repair");
+    ok(db.flush(), "append after journal repair");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close repaired journal");
+    ok(db.init("/torn-journal", cfg, std::make_unique<HostStorage>(path)), "reopen repaired journal");
+    for (const char *id : {"durable-prefix", "torn", "captured-by-repair", "after-repair"}) {
+        ok(db.model("First").findById(id), id);
+    }
+    ok(db.model("Other").findById("independent"), "replay independent model");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close restored journal");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -399,6 +533,9 @@ int main(int argc, char **argv) {
         testOversizeAtomicity((root / "limits").string());
         testBackgroundSync((root / "background").string());
         testBackgroundJournalPages((root / "journal-pages").string());
+        testCheckpointDoesNotBlockCreates((root / "checkpoint").string());
+        testOversizedCheckpointKeepsJournalsMoving((root / "large-checkpoint").string());
+        testTornJournalIsRepairedBeforeAppend((root / "torn-journal").string());
         testFailedInitDiagnostics((root / "diagnostics").string());
         std::cout << "Fresh journal preflight host regression: PASS\n";
         return 0;

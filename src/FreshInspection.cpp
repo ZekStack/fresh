@@ -63,7 +63,7 @@ FreshResult FreshModel::listRecords(const FreshRecordRetrieveOptions &options) c
 		                         : _state->docs.size();
 		snapshot.reserve(count);
 		if (_state->type == FreshModelType::Stream) {
-			for (const JsonDocument &record : _state->streamEntries) {
+			for (const FreshDocument &record : _state->streamEntries) {
 				JsonDocument copy;
 				FreshResult cloneResult = FreshCloneJson(
 				    copy,
@@ -202,13 +202,11 @@ FreshResult FreshModel::replaceById(const std::string &id, const JsonDocument &r
 	record.op = FreshJournalOp::Update;
 	record.sequence = 1; // placeholder sequence
 	record.id = id;
-	result = FreshCloneJson(record.doc, candidate.as<JsonVariantConst>(), "journal document");
-	if (!result) return result;
-	result = FreshBuildJournalRecord(*_owner, record, _owner->_config.maxJournalRecordBytes);
-	if (!result) return result;
-
 	JsonDocument resultDoc;
 	result = FreshCloneJson(resultDoc, candidate.as<JsonVariantConst>(), "result document");
+	if (!result) return result;
+	record.doc = std::move(candidate);
+	result = FreshBuildJournalRecord(*_owner, record, _owner->_config.maxJournalRecordBytes);
 	if (!result) return result;
 
 	FreshEvent event;
@@ -243,7 +241,7 @@ FreshResult FreshModel::replaceById(const std::string &id, const JsonDocument &r
 
 		record.sequence = _owner->_nextPendingSequence++;
 		_state->lastSequence = record.sequence;
-		found->second = std::move(candidate);
+		found->second = record.doc;
 		_state->pending.push_back(std::move(record));
 		_state->dirty = true;
 		_state->revision = nextRevision;
