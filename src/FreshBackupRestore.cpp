@@ -605,7 +605,7 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 			    }
 		    }
 		    if (type == FreshModelType::Stream) {
-			    currentModel->streamEntries.push_back(std::move(document));
+			    currentModel->streamEntries.emplace_back(std::move(document));
 		    } else {
 			    const char *id = document["_id"] | "";
 			    currentModel->docs[id] = std::move(document);
@@ -703,7 +703,7 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 		result = FreshJsonCreateArray(snapshot[arrayName], snapshot, records, "snapshot records");
 		if (!result) return result;
 		if (state->type == FreshModelType::Stream) {
-			for (const JsonDocument &document : state->streamEntries) {
+			for (const FreshDocument &document : state->streamEntries) {
 				result = FreshJsonAdd(records, document.as<JsonVariantConst>(), snapshot, "snapshot stream entry");
 				if (!result) return result;
 			}
@@ -883,6 +883,7 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 			state->revision = 1;
 			state->dropped = false;
 			state->degraded = false;
+			state->hasDurableBaseline = true;
 			state->dirty = false;
 			state->snapshotRequired = false;
 			state->recordsSinceSnapshot = 0;

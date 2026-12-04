@@ -4,6 +4,7 @@
 #include "FreshBuffer.h"
 #include "FreshMutex.h"
 
+#include <algorithm>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -35,12 +36,35 @@ enum class FreshJournalOp : uint8_t {
 	Append = 4,
 };
 
+// Published records are immutable. Persistence and readers can retain a record
+// across a concurrent replacement or removal without copying its JSON.
+class FreshDocument {
+  public:
+	FreshDocument() = default;
+	explicit FreshDocument(JsonDocument &&doc)
+	    : _value(std::make_shared<const JsonDocument>(std::move(doc))) {
+	}
+
+	FreshDocument &operator=(JsonDocument &&doc) {
+		*this = FreshDocument(std::move(doc));
+		return *this;
+	}
+
+	const JsonDocument &operator*() const { return *_value; }
+
+	template <typename T>
+	T as() const { return _value->as<T>(); }
+
+  private:
+	std::shared_ptr<const JsonDocument> _value;
+};
+
 struct FreshPendingRecord {
 	FreshJournalOp op = FreshJournalOp::Create;
 	uint64_t sequence = 0;
 	size_t preparedJournalBytes = 0; // transient preflight only; never serialized
 	std::string id;
-	JsonDocument doc;
+	FreshDocument doc;
 	size_t maxEntries = 0;
 };
 
@@ -90,18 +114,36 @@ struct FreshSlotReadResult {
 	bool missing = true;
 };
 
+struct FreshSyncRetry {
+	uint32_t startedAt = 0;
+	uint32_t delayMs = 0;
+
+	bool ready(uint32_t now) const { return now - startedAt >= delayMs; }
+
+	void fail(uint32_t intervalMs) {
+		startedAt = millis();
+		const uint32_t ceiling = intervalMs > 60000U ? intervalMs : 60000U;
+		delayMs = delayMs == 0 ? intervalMs
+		    : static_cast<uint32_t>(std::min<uint64_t>(2ULL * delayMs, ceiling));
+	}
+};
+
 struct FreshModel::State {
 	std::string name;
 	std::string storageId;
 	FreshModelType type = FreshModelType::General;
-	std::map<std::string, JsonDocument> docs;
-	std::deque<JsonDocument> streamEntries;
+	std::map<std::string, FreshDocument> docs;
+	std::deque<FreshDocument> streamEntries;
 	std::deque<FreshPendingRecord> pending;
 	FreshResultValidator validator;
 	bool dirty = false;
 	bool dropped = false;
 	bool degraded = false;
 	bool snapshotRequired = false;
+	bool hasDurableBaseline = false;
+	FreshSyncRetry journalRetry;
+	FreshSyncRetry checkpointRetry;
+	uint64_t durableSequence = 0;
 	uint32_t recordsSinceSnapshot = 0;
 	size_t bytesSinceSnapshot = 0;
 	uint64_t checkpointSequence = 0;

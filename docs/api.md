@@ -173,7 +173,16 @@ FreshResult collectGarbage(FreshGarbageCollectionResult& result);
 FreshDiagnostics diagnostics() const;
 ```
 
-`flush()` writes captured pending journal data. `forceSync()` also forces checkpoint processing.
+`flush()` writes captured journal records and makes new models or repairs durable
+when a snapshot is required. `forceSync()` also checkpoints models with journal data.
+Writes accepted after the captured cutoff can remain pending.
+
+Background journal pages release the database mutex before encoding and writing.
+Ordinary checkpoints replay durable data privately, so live reads and mutations
+can continue during compaction. A failed optional checkpoint is retried per
+model. Fresh still drains that model's journal and continues syncing other
+models. A partial journal write instead requires a verified repair snapshot
+before Fresh appends to that journal again.
 
 ### Structured sync diagnostics
 
