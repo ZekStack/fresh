@@ -74,8 +74,8 @@ FreshResult Fresh::prepareBackupPlan(
 		}
 
 		if (state->type == FreshModelType::Stream) {
-			for (const JsonDocument &doc : state->streamEntries) {
-				const size_t payloadBytes = measureMsgPack(doc);
+			for (const FreshDocument &doc : state->streamEntries) {
+				const size_t payloadBytes = measureMsgPack(*doc);
 				if (payloadBytes == 0 || payloadBytes > UINT32_MAX) {
 					return FreshResult::failure(FreshStatus::InternalError, "invalid backup stream entry size");
 				}
@@ -88,7 +88,7 @@ FreshResult Fresh::prepareBackupPlan(
 			}
 		} else {
 			for (const auto &docEntry : state->docs) {
-				const size_t payloadBytes = measureMsgPack(docEntry.second);
+				const size_t payloadBytes = measureMsgPack(*docEntry.second);
 				if (payloadBytes == 0 || payloadBytes > UINT32_MAX) {
 					return FreshResult::failure(FreshStatus::InternalError, "invalid backup document size");
 				}

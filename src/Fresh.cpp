@@ -584,7 +584,7 @@ void Fresh::syncLoop() {
 		}
 		if (force || static_cast<uint32_t>(millis()) - retryStarted >= retryDelayMs) {
 			const FreshResult result = syncDirty(force, &background);
-			if (result) {
+			if (result || background.modelFailure) {
 				retryDelayMs = 0;
 			} else {
 				retryStarted = static_cast<uint32_t>(millis());

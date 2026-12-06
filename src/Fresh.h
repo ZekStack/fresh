@@ -660,12 +660,13 @@ class Fresh {
 	    FreshSyncReport *report = nullptr
 	);
 	FreshResult applyRecord(const std::shared_ptr<FreshModel::State> &state, const FreshPendingRecord &record);
-	FreshResult loadSnapshot(const std::shared_ptr<FreshModel::State> &state);
-	FreshResult loadJournal(const std::shared_ptr<FreshModel::State> &state);
+	FreshResult loadSnapshot(const std::shared_ptr<FreshModel::State> &state, bool advanceSequence = true);
+	FreshResult loadJournal(const std::shared_ptr<FreshModel::State> &state, bool advanceSequence = true);
 	FreshResult loadModel(const std::shared_ptr<FreshModel::State> &state, FreshModelLoadInfo &info);
 	struct BackgroundSync {
 		std::string afterModel;
 		bool moreWork = false;
+		bool modelFailure = false;
 	};
 	FreshResult syncDirty(bool force, BackgroundSync *background = nullptr);
 	FreshResult syncDirtyImpl(

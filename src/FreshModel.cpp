@@ -13,7 +13,7 @@ namespace {
 
 struct FreshDocumentSnapshot {
 	std::string id;
-	JsonDocument doc;
+	FreshDocument doc;
 };
 
 } // namespace
@@ -182,9 +182,6 @@ FreshResult FreshModel::create(JsonDocument &doc) {
 		}
 	}
 
-	JsonDocument stored;
-	result = FreshCloneJson(stored, candidate.as<JsonVariantConst>(), "stored document");
-	if (!result) return result;
 	JsonDocument resultDoc;
 	result = FreshCloneJson(resultDoc, candidate.as<JsonVariantConst>(), "result document");
 	if (!result) return result;
@@ -196,8 +193,7 @@ FreshResult FreshModel::create(JsonDocument &doc) {
 	record.op = FreshJournalOp::Create;
 	record.sequence = 1; // placeholder sequence
 	record.id = id;
-	result = FreshCloneJson(record.doc, candidate.as<JsonVariantConst>(), "journal document");
-	if (!result) return result;
+	record.doc = std::move(candidate);
 	result = FreshBuildJournalRecord(*_owner, record, _owner->_config.maxJournalRecordBytes);
 	if (!result) return result;
 
@@ -230,7 +226,7 @@ FreshResult FreshModel::create(JsonDocument &doc) {
 
 		record.sequence = _owner->_nextPendingSequence++;
 		_state->lastSequence = record.sequence;
-		_state->docs[id] = std::move(stored);
+		_state->docs[id] = record.doc;
 		_state->pending.push_back(std::move(record));
 		_state->dirty = true;
 		_state->revision = nextRevision;
@@ -289,8 +285,7 @@ FreshResult FreshModel::append(JsonDocument &doc, const FreshStreamAppendOptions
 	record.op = FreshJournalOp::Append;
 	record.sequence = 1; // placeholder sequence
 	record.maxEntries = options.maxEntries;
-	result = FreshCloneJson(record.doc, stored.as<JsonVariantConst>(), "journal stream entry");
-	if (!result) return result;
+	record.doc = std::move(stored);
 	result = FreshBuildJournalRecord(*_owner, record, _owner->_config.maxJournalRecordBytes);
 	if (!result) return result;
 
@@ -319,7 +314,7 @@ FreshResult FreshModel::append(JsonDocument &doc, const FreshStreamAppendOptions
 		if (!result) return result;
 
 		record.sequence = _owner->_nextPendingSequence++;
-		_state->streamEntries.push_back(std::move(stored));
+		_state->streamEntries.push_back(record.doc);
 		while (options.maxEntries > 0 && _state->streamEntries.size() > options.maxEntries) {
 			_state->streamEntries.pop_front();
 		}
@@ -377,7 +372,7 @@ FreshResult FreshModel::find(FreshPredicate predicate, bool stopAtFirst) const {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "predicate is required");
 	}
 
-	std::vector<FreshDocumentSnapshot> snapshot;
+	std::vector<FreshDocument> snapshot;
 	{
 		FreshLock lock(*_owner->_mutex);
 		if (!lock) return FreshResult::failure(FreshStatus::InternalError, "failed to lock database");
@@ -389,15 +384,7 @@ FreshResult FreshModel::find(FreshPredicate predicate, bool stopAtFirst) const {
 		if (!valid) return valid;
 		snapshot.reserve(_state->docs.size());
 		for (const auto &entry : _state->docs) {
-			FreshDocumentSnapshot item;
-			item.id = entry.first;
-			FreshResult cloneResult = FreshCloneJson(
-			    item.doc,
-			    entry.second.as<JsonVariantConst>(),
-			    "predicate snapshot"
-			);
-			if (!cloneResult) return cloneResult;
-			snapshot.push_back(std::move(item));
+			snapshot.push_back(entry.second);
 		}
 	}
 
@@ -407,11 +394,11 @@ FreshResult FreshModel::find(FreshPredicate predicate, bool stopAtFirst) const {
 		return FreshJsonAllocationFailure("find result");
 	}
 	size_t affectedCount = 0;
-	for (const FreshDocumentSnapshot &entry : snapshot) {
-		if (!predicate(entry.doc)) continue;
+	for (const FreshDocument &entry : snapshot) {
+		if (!predicate(*entry)) continue;
 		FreshResult addResult = FreshJsonAdd(
 		    array,
-		    entry.doc.as<JsonVariantConst>(),
+		    entry.as<JsonVariantConst>(),
 		    resultDoc,
 		    "find result"
 		);
@@ -507,8 +494,7 @@ FreshResult FreshModel::updateById(
     record.op = FreshJournalOp::Update;
     record.sequence = 1; // placeholder sequence
     record.id = id;
-    result = FreshCloneJson(record.doc, candidate.as<JsonVariantConst>(), "journal document");
-    if (!result) return result;
+    record.doc = std::move(candidate);
     result = FreshBuildJournalRecord(*_owner, record, _owner->_config.maxJournalRecordBytes);
     if (!result) return result;
 
@@ -519,7 +505,7 @@ FreshResult FreshModel::updateById(
             return FreshJsonAllocationFailure("update result");
         }
         result = FreshJsonAdd(
-            array, candidate.as<JsonVariantConst>(), resultDoc, "changed documents result"
+            array, record.doc.as<JsonVariantConst>(), resultDoc, "changed documents result"
         );
         if (!result) return result;
         resultDoc.shrinkToFit();
@@ -553,7 +539,7 @@ FreshResult FreshModel::updateById(
 
         record.sequence = _owner->_nextPendingSequence++;
         _state->lastSequence = record.sequence;
-        found->second = std::move(candidate);
+        found->second = record.doc;
         _state->pending.push_back(std::move(record));
         _state->dirty = true;
         _state->revision = nextRevision;
@@ -624,47 +610,39 @@ FreshResult FreshModel::update(
 		validator = _state->validator;
 		snapshot.reserve(_state->docs.size());
 		for (const auto &entry : _state->docs) {
-			FreshDocumentSnapshot item;
-			item.id = entry.first;
-			FreshResult cloneResult = FreshCloneJson(
-			    item.doc,
-			    entry.second.as<JsonVariantConst>(),
-			    "update snapshot"
-			);
-			if (!cloneResult) return cloneResult;
-			snapshot.push_back(std::move(item));
+			snapshot.push_back({entry.first, entry.second});
 		}
 	}
 
 	struct FreshUpdateCandidate {
 		std::string id;
-		JsonDocument doc;
 		FreshPendingRecord record;
 	};
 	std::vector<FreshUpdateCandidate> candidates;
 	for (const FreshDocumentSnapshot &entry : snapshot) {
-		if (!predicate(entry.doc)) continue;
+		if (!predicate(*entry.doc)) continue;
 
 		FreshUpdateCandidate candidate;
 		candidate.id = entry.id;
+		JsonDocument replacement(&FreshJsonAllocator());
 		FreshResult result = FreshCloneJson(
-		    candidate.doc,
+		    replacement,
 		    entry.doc.as<JsonVariantConst>(),
 		    "existing document"
 		);
 		if (!result) return result;
-		result = FreshMergePatch(candidate.doc, patch);
+		result = FreshMergePatch(replacement, patch);
 		if (!result) return result;
-		result = FreshJsonSet(candidate.doc["updatedAt"], updateTime, candidate.doc, "updatedAt");
+		result = FreshJsonSet(replacement["updatedAt"], updateTime, replacement, "updatedAt");
 		if (!result) return result;
 		result = _owner->checkPayloadSize(
-		    measureMsgPack(candidate.doc),
+		    measureMsgPack(replacement),
 		    _owner->_config.maxDocumentBytes,
 		    "document"
 		);
 		if (!result) return result;
 		if (validator) {
-			FreshValidationResult validation = validator(candidate.doc);
+			FreshValidationResult validation = validator(replacement);
 			if (!validation) {
 				return FreshResult::failure(
 				    FreshStatus::ValidationFailed,
@@ -675,12 +653,7 @@ FreshResult FreshModel::update(
 		candidate.record.op = FreshJournalOp::Update;
 		candidate.record.sequence = 1; // placeholder sequence
 		candidate.record.id = entry.id;
-		result = FreshCloneJson(
-		    candidate.record.doc,
-		    candidate.doc.as<JsonVariantConst>(),
-		    "journal document"
-		);
-		if (!result) return result;
+		candidate.record.doc = std::move(replacement);
 		result = FreshBuildJournalRecord(
 		    *_owner,
 		    candidate.record,
@@ -700,7 +673,7 @@ FreshResult FreshModel::update(
 			for (const FreshUpdateCandidate &candidate : candidates) {
 				FreshResult addResult = FreshJsonAdd(
 				    array,
-				    candidate.doc.as<JsonVariantConst>(),
+				    candidate.record.doc.as<JsonVariantConst>(),
 				    resultDoc,
 				    "changed documents result"
 				);
@@ -708,10 +681,10 @@ FreshResult FreshModel::update(
 			}
 		} else {
 			for (const FreshDocumentSnapshot &entry : snapshot) {
-				const JsonDocument *selected = &entry.doc;
+				const JsonDocument *selected = &*entry.doc;
 				for (const FreshUpdateCandidate &candidate : candidates) {
 					if (candidate.id == entry.id) {
-						selected = &candidate.doc;
+						selected = &*candidate.record.doc;
 						break;
 					}
 				}
@@ -773,7 +746,7 @@ FreshResult FreshModel::update(
 			// Every target was checked above, under the same database lock.
 			auto found = _state->docs.find(candidate.id);
 			_state->lastSequence = candidate.record.sequence;
-			found->second = std::move(candidate.doc);
+			found->second = candidate.record.doc;
 			_state->pending.push_back(std::move(candidate.record));
 			_state->dirty = true;
 			events.push_back({
@@ -828,16 +801,17 @@ FreshResult FreshModel::deleteById(const std::string &id) {
 
         FreshPendingRecord record;
         record.op = FreshJournalOp::Delete;
-        record.sequence = _owner->_nextPendingSequence;
+        record.sequence = 1; // placeholder sequence
         record.id = id;
         FreshResult journal = FreshBuildJournalRecord(
             *_owner, record, _owner->_config.maxJournalRecordBytes
         );
         if (!journal) return journal;
         journal = FreshCheckPreparedJournalSize(
-            record, record.sequence, _owner->_config.maxJournalRecordBytes
+            record, _owner->_nextPendingSequence, _owner->_config.maxJournalRecordBytes
         );
         if (!journal) return journal;
+        record.sequence = _owner->_nextPendingSequence;
 
         // All fallible preparation precedes changes to the model and journal.
         _state->pending.push_back(std::move(record));
@@ -893,21 +867,13 @@ FreshResult FreshModel::deleteMany(FreshPredicate predicate) {
 		capturedRevision = _state->revision;
 		snapshot.reserve(_state->docs.size());
 		for (const auto &entry : _state->docs) {
-			FreshDocumentSnapshot item;
-			item.id = entry.first;
-			FreshResult cloneResult = FreshCloneJson(
-			    item.doc,
-			    entry.second.as<JsonVariantConst>(),
-			    "delete snapshot"
-			);
-			if (!cloneResult) return cloneResult;
-			snapshot.push_back(std::move(item));
+			snapshot.push_back({entry.first, entry.second});
 		}
 	}
 
 	std::vector<FreshPendingRecord> records;
 	for (const FreshDocumentSnapshot &entry : snapshot) {
-		if (!predicate(entry.doc)) continue;
+		if (!predicate(*entry.doc)) continue;
 		FreshPendingRecord record;
 		record.op = FreshJournalOp::Delete;
 		record.sequence = 1; // placeholder sequence
@@ -999,7 +965,7 @@ FreshResult FreshModel::retrieve(
 		return FreshResult::failure(FreshStatus::InvalidModel, "invalid model");
 	}
 
-	std::vector<JsonDocument> snapshot;
+	std::vector<FreshDocument> snapshot;
 	{
 		FreshLock lock(*_owner->_mutex);
 		if (!lock) return FreshResult::failure(FreshStatus::InternalError, "failed to lock database");
@@ -1010,12 +976,7 @@ FreshResult FreshModel::retrieve(
 		);
 		if (!valid) return valid;
 		snapshot.reserve(_state->streamEntries.size());
-		for (const JsonDocument &entry : _state->streamEntries) {
-			JsonDocument copy;
-			FreshResult cloneResult = FreshCloneJson(copy, entry.as<JsonVariantConst>(), "stream snapshot");
-			if (!cloneResult) return cloneResult;
-			snapshot.push_back(std::move(copy));
-		}
+		snapshot.assign(_state->streamEntries.begin(), _state->streamEntries.end());
 	}
 
 	JsonDocument resultDoc(&FreshJsonAllocator());
@@ -1028,7 +989,7 @@ FreshResult FreshModel::retrieve(
 	const size_t total = snapshot.size();
 	for (size_t i = 0; i < total; ++i) {
 		const size_t index = options.reverse ? total - 1 - i : i;
-		const JsonDocument &entry = snapshot[index];
+		const JsonDocument &entry = *snapshot[index];
 		if (predicate && !predicate(entry)) continue;
 		if (skipped < options.offset) {
 			skipped++;
@@ -1057,7 +1018,7 @@ FreshResult FreshModel::streamTo(Print &out) const {
 	if (_owner == nullptr || _state == nullptr) {
 		return FreshResult::failure(FreshStatus::InvalidModel, "invalid model");
 	}
-	std::vector<JsonDocument> snapshot;
+	std::vector<FreshDocument> snapshot;
 	{
 		FreshLock lock(*_owner->_mutex);
 		if (!lock) return FreshResult::failure(FreshStatus::InternalError, "failed to lock database");
@@ -1068,18 +1029,13 @@ FreshResult FreshModel::streamTo(Print &out) const {
 		);
 		if (!valid) return valid;
 		snapshot.reserve(_state->streamEntries.size());
-		for (const JsonDocument &entry : _state->streamEntries) {
-			JsonDocument copy;
-			FreshResult cloneResult = FreshCloneJson(copy, entry.as<JsonVariantConst>(), "stream export snapshot");
-			if (!cloneResult) return cloneResult;
-			snapshot.push_back(std::move(copy));
-		}
+		snapshot.assign(_state->streamEntries.begin(), _state->streamEntries.end());
 	}
 
 	size_t bytes = 0;
-	for (const JsonDocument &entry : snapshot) {
-		const size_t expected = measureMsgPack(entry);
-		const size_t written = serializeMsgPack(entry, out);
+	for (const FreshDocument &entry : snapshot) {
+		const size_t expected = measureMsgPack(*entry);
+		const size_t written = serializeMsgPack(*entry, out);
 		if (written != expected) {
 			return FreshResult::failure(FreshStatus::FileSystemError, "stream export was truncated", bytes);
 		}

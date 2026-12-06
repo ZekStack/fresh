@@ -18,6 +18,8 @@
 namespace {
 std::atomic<bool> injectPersistedSizeMismatch{false};
 std::atomic<bool> injectDurableVerificationFailure{false};
+std::atomic<bool> injectPartialJournalWrite{false};
+std::atomic<void (*)()> beforeCheckpoint{nullptr};
 }
 
 void FreshTestInjectPersistedSizeMismatch() {
@@ -26,6 +28,14 @@ void FreshTestInjectPersistedSizeMismatch() {
 
 void FreshTestInjectDurableVerificationFailure() {
 	injectDurableVerificationFailure.store(true);
+}
+
+void FreshTestInjectPartialJournalWrite() {
+	injectPartialJournalWrite.store(true);
+}
+
+void FreshTestBeforeCheckpoint(void (*callback)()) {
+	beforeCheckpoint.store(callback);
 }
 #endif
 #include <set>
@@ -71,7 +81,6 @@ struct FreshModelSyncBatch {
 	std::string journalPath;
 	FreshModelType type = FreshModelType::General;
 	bool dropped = false;
-	bool writeSnapshot = false;
 	uint32_t storageEpoch = 0;
 	uint64_t checkpointSequence = 0;
 	size_t maxSnapshotBytes = FreshMaxPersistedPayloadBytes;
@@ -85,7 +94,6 @@ struct FreshModelSyncResult {
 	FreshResult result = FreshResult::success("model synced");
 	size_t recordsWritten = 0;
 	size_t bytesWritten = 0;
-	bool snapshotWritten = false;
 	bool dropped = false;
 };
 
@@ -95,14 +103,6 @@ std::string FreshSlotPath(const std::string &basePath, const char *fileBaseName,
 	fileName.push_back(slot);
 	fileName += ".msgpack";
 	return FreshJoinPath(basePath, fileName);
-}
-
-bool FreshAddRequiredBytes(size_t &total, size_t value) {
-	if (value > std::numeric_limits<size_t>::max() - total) {
-		return false;
-	}
-	total += value;
-	return true;
 }
 
 FreshResult FreshAllocateBuffer(
@@ -409,6 +409,95 @@ FreshResult FreshValidateSnapshotPayload(
 	return FreshResult::success();
 }
 
+template <typename Model>
+void FreshCaptureSnapshotDocuments(const Model &state, std::vector<FreshDocument> &documents) {
+	if (state.type == FreshModelType::Stream) {
+		documents.assign(state.streamEntries.begin(), state.streamEntries.end());
+	} else {
+		documents.reserve(state.docs.size());
+		for (const auto &entry : state.docs) documents.push_back(entry.second);
+	}
+}
+
+FreshResult FreshBuildSnapshot(
+    FreshModelSyncBatch &batch, const std::vector<FreshDocument> &documents,
+    FreshSyncReport &report, bool background
+) {
+#if defined(FRESH_TESTING)
+	if (auto callback = beforeCheckpoint.exchange(nullptr)) callback();
+#endif
+	batch.snapshotRecordCount = documents.size();
+	JsonDocument snapshot(&FreshJsonAllocator());
+	FreshResult result = FreshJsonSet(snapshot["version"], FreshSnapshotVersion, snapshot, "snapshot version");
+	if (!result) return result;
+	result = FreshJsonSet(snapshot["storageId"], batch.storageId, snapshot, "snapshot storage id");
+	if (!result) return result;
+	result = FreshJsonSet(snapshot["type"], FreshModelTypeToString(batch.type), snapshot, "snapshot type");
+	if (!result) return result;
+	result = FreshJsonSet(snapshot["appliedThroughSequence"], batch.checkpointSequence, snapshot, "snapshot sequence");
+	if (!result) return result;
+	result = FreshJsonSet(snapshot["recordCount"], batch.snapshotRecordCount, snapshot, "snapshot count");
+	if (!result) return result;
+
+	JsonArray rows;
+	const char *arrayName = batch.type == FreshModelType::Stream ? "entries" : "docs";
+	result = FreshJsonCreateArray(snapshot[arrayName], snapshot, rows, "snapshot records");
+	if (!result) return result;
+	size_t preparedItems = 0;
+	size_t documentBytes = 0;
+	for (const FreshDocument &doc : documents) {
+		FreshPaceBackgroundSync(background, preparedItems);
+		documentBytes += measureMsgPack(*doc);
+		if (documentBytes > batch.maxSnapshotBytes) {
+			report.actualBytes = documentBytes;
+			return FreshResult::failure(
+			    FreshStatus::SizeLimitExceeded, "snapshot size limit exceeded", documentBytes
+			);
+		}
+		result = FreshJsonAdd(rows, doc.as<JsonVariantConst>(), snapshot, "snapshot record");
+		if (!result) return result;
+	}
+	result = FreshValidateSnapshotPayload(
+	    snapshot, batch.storageId, batch.type, batch.checkpointSequence, batch.snapshotRecordCount
+	);
+	if (!result) return result;
+	batch.snapshotPayloadBytes = measureMsgPack(snapshot);
+	report.expectedBytes = report.actualBytes = batch.snapshotPayloadBytes;
+	if (batch.snapshotPayloadBytes > batch.maxSnapshotBytes) {
+		return FreshResult::failure(
+		    FreshStatus::SizeLimitExceeded, "snapshot size limit exceeded", batch.snapshotPayloadBytes
+		);
+	}
+	batch.snapshot = std::move(snapshot);
+	return FreshResult::success();
+}
+
+FreshResult FreshBuildSyncManifest(const std::vector<FreshModelSyncBatch> &models, JsonDocument &manifest) {
+	const size_t count = std::count_if(models.begin(), models.end(), [](const auto &model) {
+		return !model.dropped;
+	});
+	FreshResult result = FreshJsonSet(manifest["version"], FreshManifestVersion, manifest, "manifest version");
+	if (!result) return result;
+	result = FreshJsonSet(manifest["modelCount"], count, manifest, "manifest count");
+	if (!result) return result;
+	JsonArray rows;
+	result = FreshJsonCreateArray(manifest["models"], manifest, rows, "manifest models");
+	if (!result) return result;
+	for (const FreshModelSyncBatch &model : models) {
+		if (model.dropped) continue;
+		JsonObject row;
+		result = FreshJsonAddObject(rows, manifest, row, "manifest model");
+		if (!result) return result;
+		result = FreshJsonSet(row["name"], model.name, manifest, "manifest model name");
+		if (!result) return result;
+		result = FreshJsonSet(row["storageId"], model.storageId, manifest, "manifest storage id");
+		if (!result) return result;
+		result = FreshJsonSet(row["type"], FreshModelTypeToString(model.type), manifest, "manifest model type");
+		if (!result) return result;
+	}
+	return FreshValidateManifestPayload(manifest);
+}
+
 FreshResult FreshWriteJournalRecord(
     const FreshModelSyncBatch &batch,
     const FreshJournalSyncRecord &record,
@@ -432,6 +521,12 @@ FreshResult FreshWriteJournalRecord(
 	report.attemptedWrite = true;
 
 	FreshWriteU32(file, FreshJournalMagic);
+#if defined(FRESH_TESTING)
+	if (injectPartialJournalWrite.exchange(false)) {
+		(void)file.syncAndClose();
+		return FreshResult::failure(FreshStatus::FileSystemError, "injected partial journal write");
+	}
+#endif
 	FreshWriteU16(file, FreshJournalVersion);
 	file.write(static_cast<uint8_t>(record.op));
 	file.write(static_cast<uint8_t>(0));
@@ -509,7 +604,7 @@ FreshResult FreshWriteSnapshotBatch(
 	return FreshResult::success("snapshot written");
 }
 
-FreshModelSyncResult FreshWriteActiveModelBatch(
+FreshModelSyncResult FreshWriteJournalPage(
     const FreshModelSyncBatch &batch,
     FreshSyncReport &report,
     size_t maxJournalRecordBytes,
@@ -535,24 +630,6 @@ FreshModelSyncResult FreshWriteActiveModelBatch(
 		}
 		result.recordsWritten++;
 		result.bytesWritten += record.payload.size();
-	}
-
-	if (batch.writeSnapshot) {
-		report.stage = FreshSyncStage::SnapshotWrite;
-		report.payload = FreshSyncPayload::Snapshot;
-		report.modelName = batch.name;
-		report.expectedBytes = batch.snapshotPayloadBytes;
-		report.actualBytes = batch.snapshotPayloadBytes;
-		report.limitBytes = batch.maxSnapshotBytes;
-		report.attemptedWrite = false;
-		bool snapshotWritten = false;
-		FreshResult snapshotResult = FreshWriteSnapshotBatch(batch, snapshotWritten, report);
-		result.snapshotWritten = snapshotWritten;
-		if (!snapshotResult) {
-			result.result = snapshotResult;
-			return result;
-		}
-		result.result = snapshotResult;
 	}
 
 	return result;
@@ -819,12 +896,7 @@ FreshResult Fresh::applyRecord(
 ) {
 	if (state->type == FreshModelType::Stream) {
 		if (record.op == FreshJournalOp::Append) {
-			JsonDocument copy;
-			FreshResult cloneResult = FreshCloneJson(copy, record.doc.as<JsonVariantConst>(), "stream record");
-			if (!cloneResult) {
-				return cloneResult;
-			}
-			state->streamEntries.push_back(std::move(copy));
+			state->streamEntries.push_back(record.doc);
 			while (record.maxEntries > 0 && state->streamEntries.size() > record.maxEntries) {
 				state->streamEntries.pop_front();
 			}
@@ -847,17 +919,12 @@ FreshResult Fresh::applyRecord(
 		return FreshResult::success();
 	}
 
-	JsonDocument copy;
-	FreshResult cloneResult = FreshCloneJson(copy, record.doc.as<JsonVariantConst>(), "journal document");
-	if (!cloneResult) {
-		return cloneResult;
-	}
-	state->docs[record.id] = std::move(copy);
+	state->docs[record.id] = record.doc;
 	state->lastSequence = record.sequence;
 	return FreshResult::success();
 }
 
-FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state) {
+FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state, bool advanceSequence) {
 	FreshSlotReadResult snapshotSlot = readDurableSlot(
 	    modelPath(state->storageId),
 	    FreshSnapshotFile,
@@ -893,8 +960,8 @@ FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state)
 		return semanticResult;
 	}
 
-	std::map<std::string, JsonDocument> loadedDocs;
-	std::deque<JsonDocument> loadedStreamEntries;
+	std::map<std::string, FreshDocument> loadedDocs;
+	std::deque<FreshDocument> loadedStreamEntries;
 	if (state->type == FreshModelType::Stream) {
 		for (JsonVariantConst entry : snapshotSlot.payload["entries"].as<JsonArrayConst>()) {
 			JsonDocument copy;
@@ -903,7 +970,7 @@ FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state)
 				state->degraded = true;
 				return cloneResult;
 			}
-			loadedStreamEntries.push_back(std::move(copy));
+			loadedStreamEntries.emplace_back(std::move(copy));
 		}
 	} else {
 		for (JsonVariantConst entry : snapshotSlot.payload["docs"].as<JsonArrayConst>()) {
@@ -926,7 +993,7 @@ FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state)
 	state->streamEntries = std::move(loadedStreamEntries);
 	state->checkpointSequence = checkpointSequence;
 	state->lastSequence = checkpointSequence;
-	_nextPendingSequence = std::max(_nextPendingSequence, checkpointSequence + 1);
+	if (advanceSequence) _nextPendingSequence = std::max(_nextPendingSequence, checkpointSequence + 1);
 	if (snapshotSlot.hadCorruptSlot) {
 		state->degraded = true;
 		return FreshLoadResult(FreshLoadStatus::LoadedWithCorruptSnapshot, "snapshot loaded with recovery");
@@ -934,7 +1001,7 @@ FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state)
 	return FreshLoadResult(FreshLoadStatus::LoadedOk, "snapshot loaded");
 }
 
-FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state) {
+FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state, bool advanceSequence) {
 	const std::string path = modelFile(state->storageId, FreshJournalFile);
 	bool journalExists = false;
 	FreshResult existsResult = FreshFS.exists(path.c_str(), journalExists);
@@ -1062,7 +1129,7 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state) 
 			break;
 		}
 		record.maxEntries = static_cast<size_t>(maxEntries);
-		_nextPendingSequence = std::max(_nextPendingSequence, record.sequence + 1);
+		if (advanceSequence) _nextPendingSequence = std::max(_nextPendingSequence, record.sequence + 1);
 		if (record.sequence <= state->checkpointSequence) {
 			journalCleanupNeeded = true;
 			cooperativeReplayYield(true);
@@ -1075,8 +1142,9 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state) 
 		}
 		record.id = recordDoc["id"] | "";
 		if (record.op != FreshJournalOp::Delete) {
+			JsonDocument document;
 			FreshResult cloneResult = FreshCloneJson(
-			    record.doc,
+			    document,
 			    recordDoc["doc"].as<JsonVariantConst>(),
 			    "journal document"
 			);
@@ -1085,6 +1153,7 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state) 
 				file.close();
 				return cloneResult;
 			}
+			record.doc = std::move(document);
 		}
 		FreshResult applyResult = applyRecord(state, record);
 		if (!applyResult) {
@@ -1149,6 +1218,9 @@ FreshResult Fresh::loadModel(
 		}
 	}
 
+	state->hasDurableBaseline = status != FreshLoadStatus::FailedToLoad;
+	state->snapshotRequired = state->snapshotRequired || status == FreshLoadStatus::LoadedWithCorruptSnapshot;
+	state->durableSequence = state->lastSequence;
 	state->dirty = state->snapshotRequired;
 	state->pending.clear();
 	state->degraded = status != FreshLoadStatus::LoadedOk;
@@ -1188,7 +1260,10 @@ FreshResult Fresh::recordToJson(const FreshPendingRecord &record, JsonDocument &
 }
 
 FreshResult Fresh::syncDirty(bool force, BackgroundSync *background) {
-	if (background != nullptr) background->moreWork = false;
+	if (background != nullptr) {
+		background->moreWork = false;
+		background->modelFailure = false;
+	}
 	// Preserve the pre-existing shutdown/format barrier through callback dispatch.
 	// Application callbacks must not invoke blocking persistence operations.
 	FreshLock completionBarrier(*_syncMutex);
@@ -1217,476 +1292,371 @@ FreshResult Fresh::syncDirtyImpl(
 		return FreshResult::failure(FreshStatus::StorageUnavailable, "storage is unavailable");
 	}
 	FreshStorageScope storageScope(_storage.get());
-	FreshLock syncLock(*_syncMutex);
-	if (!syncLock) {
-		return FreshResult::failure(FreshStatus::InternalError, "failed to lock sync");
-	}
+	const bool paged = background != nullptr && !force;
 
-	JsonDocument manifest(&FreshJsonAllocator());
-	bool shouldWriteManifest = false;
-	uint32_t manifestEpoch = 0;
-	size_t manifestPayloadBytes = 0;
-	size_t requiredBytes = 0;
-	size_t preparedItems = 0;
-	std::vector<FreshModelSyncBatch> activeBatches;
-	std::vector<FreshModelSyncBatch> droppedBatches;
+	// Legacy RAM-only imports can introduce states with no storage ID.
+	std::vector<std::shared_ptr<FreshModel::State>> missingIds;
+	std::set<std::string> reservedIds;
 	{
 		FreshLock lock(*_mutex);
 		if (!lock || !_initialized) {
 			return FreshResult::failure(FreshStatus::NotInitialized, "database not initialized");
 		}
-
-		std::set<std::string> usedStorageIds;
 		for (const auto &entry : _models) {
-			if (!entry.second->storageId.empty()) {
-				usedStorageIds.insert(entry.second->storageId);
-			}
+			if (!entry.second->storageId.empty()) reservedIds.insert(entry.second->storageId);
+			else if (!entry.second->dropped) missingIds.push_back(entry.second);
 		}
-		for (const auto &entry : _models) {
-			const auto &state = entry.second;
-			if (!state->dropped && state->storageId.empty()) {
-				std::string selectedStorageId;
-				FreshResult storageIdResult = allocateUniqueStorageId(
-				    usedStorageIds,
-				    selectedStorageId
-				);
-				if (!storageIdResult) return storageIdResult;
-
-				state->storageId = std::move(selectedStorageId);
-				usedStorageIds.insert(state->storageId);
-				state->storageEpoch++;
-				state->dirty = true;
-				state->snapshotRequired = true;
-				_manifestDirty = true;
-				_manifestEpoch++;
-			}
+	}
+	for (const auto &state : missingIds) {
+		std::string id;
+		FreshResult allocation = allocateUniqueStorageId(reservedIds, id);
+		if (!allocation) return allocation;
+		FreshLock lock(*_mutex);
+		if (state->dropped || !state->storageId.empty()) continue;
+		if (std::any_of(_models.begin(), _models.end(), [&](const auto &entry) {
+			    return entry.second->storageId == id;
+		    })) {
+			return FreshResult::failure(FreshStatus::Busy, "model storage ID reserved during sync");
 		}
-
-		shouldWriteManifest = _manifestDirty;
+		reservedIds.insert(id);
+		state->storageId = std::move(id);
+		state->storageEpoch++;
+		state->snapshotRequired = true;
+		_manifestDirty = true;
+		_manifestEpoch++;
+	}
+	std::vector<FreshModelSyncBatch> models;
+	uint32_t manifestEpoch = 0;
+	uint64_t cutoff = 0;
+	{
+		FreshLock lock(*_mutex);
+		if (!lock || !_initialized) {
+			return FreshResult::failure(FreshStatus::NotInitialized, "database not initialized");
+		}
+		cutoff = _nextPendingSequence - 1;
 		manifestEpoch = _manifestEpoch;
-		if (shouldWriteManifest) {
-			report.stage = FreshSyncStage::Preflight;
-			report.payload = FreshSyncPayload::Manifest;
-			report.modelName.clear();
-			size_t modelCount = 0;
-			for (const auto &entry : _models) {
-				if (!entry.second->dropped) modelCount++;
-			}
-			FreshResult jsonResult = FreshJsonSet(
-			    manifest["version"],
-			    FreshManifestVersion,
-			    manifest,
-			    "manifest version"
-			);
-			if (!jsonResult) return jsonResult;
-			jsonResult = FreshJsonSet(manifest["modelCount"], modelCount, manifest, "manifest count");
-			if (!jsonResult) return jsonResult;
-			JsonArray modelsArray;
-			jsonResult = FreshJsonCreateArray(manifest["models"], manifest, modelsArray, "manifest models");
-			if (!jsonResult) return jsonResult;
-			for (const auto &entry : _models) {
-				const auto &state = entry.second;
-				if (state->dropped) {
-					continue;
-				}
-				JsonObject modelObject;
-				jsonResult = FreshJsonAddObject(modelsArray, manifest, modelObject, "manifest model");
-				if (!jsonResult) return jsonResult;
-				jsonResult = FreshJsonSet(modelObject["name"], state->name, manifest, "manifest model name");
-				if (!jsonResult) return jsonResult;
-				jsonResult = FreshJsonSet(
-				    modelObject["storageId"],
-				    state->storageId,
-				    manifest,
-				    "manifest storage id"
-				);
-				if (!jsonResult) return jsonResult;
-				jsonResult = FreshJsonSet(
-				    modelObject["type"],
-				    FreshModelTypeToString(state->type),
-				    manifest,
-				    "manifest model type"
-				);
-				if (!jsonResult) return jsonResult;
-			}
-			jsonResult = FreshValidateManifestPayload(manifest);
-			if (!jsonResult) return jsonResult;
-			manifestPayloadBytes = measureMsgPack(manifest);
-			report.stage = FreshSyncStage::Preflight;
-			report.payload = FreshSyncPayload::Manifest;
-			report.modelName.clear();
-			report.expectedBytes = manifestPayloadBytes;
-			report.actualBytes = manifestPayloadBytes;
-			report.limitBytes = FreshMaxPersistedPayloadBytes;
-			report.attemptedWrite = false;
-			FreshResult manifestSize = checkPayloadSize(
-			    manifestPayloadBytes,
-			    FreshMaxPersistedPayloadBytes,
-			    "manifest"
-			);
-			if (!manifestSize) {
-				return manifestSize;
-			}
-			if (!FreshAddRequiredBytes(requiredBytes, FreshSlotHeaderSize) ||
-			    !FreshAddRequiredBytes(requiredBytes, manifestPayloadBytes)) {
-				return FreshResult::failure(FreshStatus::SizeLimitExceeded, "sync size calculation overflow");
-			}
-		}
-
-		// Commit a changed manifest only after all referenced models are durable.
-		const bool paged = background != nullptr && !force && !shouldWriteManifest;
-		auto nextModel = paged ? _models.upper_bound(background->afterModel) : _models.begin();
-		for (size_t visited = 0; visited < _models.size(); ++visited) {
-			if (nextModel == _models.end()) nextModel = _models.begin();
-			const auto &entry = *nextModel++;
+		models.reserve(_models.size());
+		for (const auto &entry : _models) {
 			const auto &state = entry.second;
-			if (!state->dirty && state->pending.empty() && !state->snapshotRequired) {
-				continue;
-			}
-			if (paged && (!activeBatches.empty() || !droppedBatches.empty())) {
-				background->moreWork = true;
-				break;
-			}
-			if (paged) background->afterModel = entry.first;
-			report.stage = FreshSyncStage::Preflight;
-			report.payload = FreshSyncPayload::None;
-			report.modelName = state->name;
-			report.expectedBytes = 0;
-			report.actualBytes = 0;
-			report.limitBytes = 0;
-			report.attemptedWrite = false;
-
-			FreshModelSyncBatch batch;
-			batch.state = std::static_pointer_cast<void>(state);
-			batch.name = state->name;
-			batch.storageId = state->storageId;
-			batch.path = modelPath(batch.storageId);
-			batch.journalPath = modelFile(batch.storageId, FreshJournalFile);
-			batch.type = state->type;
-			batch.dropped = state->dropped;
-			batch.storageEpoch = state->storageEpoch;
-			batch.checkpointSequence = state->lastSequence;
-			batch.maxSnapshotBytes = _config.maxSnapshotBytes;
-
-			if (batch.dropped) {
-				droppedBatches.push_back(std::move(batch));
-				continue;
-			}
-
-			size_t pendingBytes = 0;
-			for (const FreshPendingRecord &pending : state->pending) {
-				if (paged && batch.records.size() == FreshBackgroundJournalRecords) break;
-				FreshPaceBackgroundSync(background != nullptr, preparedItems);
-				// Identify the journal payload before JSON construction can fail.
-				report.stage = FreshSyncStage::Preflight;
-				report.payload = FreshSyncPayload::Journal;
-				report.modelName = batch.name;
-				report.expectedBytes = 0;
-				report.actualBytes = 0;
-				report.limitBytes = _config.maxJournalRecordBytes;
-				report.attemptedWrite = false;
-				JsonDocument recordDoc(&FreshJsonAllocator());
-				FreshResult recordResult = recordToJson(pending, recordDoc);
-				if (!recordResult) {
-					return recordResult;
-				}
-				const size_t recordBytes = measureMsgPack(recordDoc);
-				report.expectedBytes = recordBytes;
-				report.actualBytes = recordBytes;
-				FreshResult sizeResult = checkPayloadSize(
-				    recordBytes,
-				    _config.maxJournalRecordBytes,
-				    "journal record"
-				);
-				if (!sizeResult) {
-					return sizeResult;
-				}
-				// An individually valid oversized record can be the only record in a page.
-				if (paged && !batch.records.empty() &&
-				    (pendingBytes >= FreshBackgroundJournalBytes ||
-				     recordBytes > FreshBackgroundJournalBytes - pendingBytes)) {
-					break;
-				}
-				FreshJournalSyncRecord record;
-				record.sequence = pending.sequence;
-				record.op = pending.op;
-				FreshResult allocation = FreshAllocateBuffer(
-				    record.payload,
-				    recordBytes,
-				    "journal record",
-				    FreshAllocationCategory::JournalPayload
-				);
-				if (!allocation) {
-					return allocation;
-				}
-				const size_t written = serializeMsgPack(
-				    recordDoc,
-				    record.payload.data(),
-				    record.payload.size()
-				);
-				if (written != record.payload.size()) {
-					return FreshResult::failure(FreshStatus::InternalError, "failed to serialize journal record");
-				}
-				if (!FreshAddRequiredBytes(pendingBytes, record.payload.size()) ||
-				    !FreshAddRequiredBytes(requiredBytes, FreshJournalHeaderSize) ||
-				    !FreshAddRequiredBytes(requiredBytes, record.payload.size())) {
-					return FreshResult::failure(FreshStatus::SizeLimitExceeded, "sync size calculation overflow");
-				}
-				batch.records.push_back(std::move(record));
-			}
-
-			const bool recordsRemain = batch.records.size() < state->pending.size();
-			if (paged && recordsRemain) background->moreWork = true;
-			// A checkpoint represents the complete state through lastSequence.
-			batch.writeSnapshot = !recordsRemain && (
-			    force || state->snapshotRequired ||
-			    FreshShouldCheckpointRecords(
-			        state->recordsSinceSnapshot,
-			        batch.records.size(),
-			        _config.snapshotRecordThreshold
-			    ) ||
-			    FreshShouldCheckpointBytes(
-			        state->bytesSinceSnapshot,
-			        pendingBytes,
-			        _config.snapshotBytesThreshold
-			    )
-			);
-			if (batch.writeSnapshot) {
-				// Identify the snapshot payload before JSON construction can fail.
-				report.stage = FreshSyncStage::Preflight;
-				report.payload = FreshSyncPayload::Snapshot;
-				report.modelName = batch.name;
-				report.expectedBytes = 0;
-				report.actualBytes = 0;
-				report.limitBytes = _config.maxSnapshotBytes;
-				report.attemptedWrite = false;
-				batch.snapshotRecordCount = state->type == FreshModelType::Stream
-				                                ? state->streamEntries.size()
-				                                : state->docs.size();
-				FreshResult jsonResult = FreshJsonSet(
-				    batch.snapshot["version"],
-				    FreshSnapshotVersion,
-				    batch.snapshot,
-				    "snapshot version"
-				);
-				if (!jsonResult) return jsonResult;
-				jsonResult = FreshJsonSet(
-				    batch.snapshot["storageId"],
-				    batch.storageId,
-				    batch.snapshot,
-				    "snapshot storage id"
-				);
-				if (!jsonResult) return jsonResult;
-				jsonResult = FreshJsonSet(
-				    batch.snapshot["type"],
-				    FreshModelTypeToString(batch.type),
-				    batch.snapshot,
-				    "snapshot type"
-				);
-				if (!jsonResult) return jsonResult;
-				jsonResult = FreshJsonSet(
-				    batch.snapshot["appliedThroughSequence"],
-				    batch.checkpointSequence,
-				    batch.snapshot,
-				    "snapshot sequence"
-				);
-				if (!jsonResult) return jsonResult;
-				jsonResult = FreshJsonSet(
-				    batch.snapshot["recordCount"],
-				    batch.snapshotRecordCount,
-				    batch.snapshot,
-				    "snapshot count"
-				);
-				if (!jsonResult) return jsonResult;
-
-				JsonArray records;
-				const char *arrayName = batch.type == FreshModelType::Stream ? "entries" : "docs";
-				jsonResult = FreshJsonCreateArray(
-				    batch.snapshot[arrayName],
-				    batch.snapshot,
-				    records,
-				    "snapshot records"
-				);
-				if (!jsonResult) return jsonResult;
-				if (batch.type == FreshModelType::Stream) {
-					for (const JsonDocument &streamEntry : state->streamEntries) {
-						FreshPaceBackgroundSync(background != nullptr, preparedItems);
-						jsonResult = FreshJsonAdd(
-						    records,
-						    streamEntry.as<JsonVariantConst>(),
-						    batch.snapshot,
-						    "snapshot stream entry"
-						);
-						if (!jsonResult) return jsonResult;
-					}
-				} else {
-					for (const auto &docEntry : state->docs) {
-						FreshPaceBackgroundSync(background != nullptr, preparedItems);
-						jsonResult = FreshJsonAdd(
-						    records,
-						    docEntry.second.as<JsonVariantConst>(),
-						    batch.snapshot,
-						    "snapshot document"
-						);
-						if (!jsonResult) return jsonResult;
-					}
-				}
-				jsonResult = FreshValidateSnapshotPayload(
-				    batch.snapshot,
-				    batch.storageId,
-				    batch.type,
-				    batch.checkpointSequence,
-				    batch.snapshotRecordCount
-				);
-				if (!jsonResult) return jsonResult;
-				batch.snapshotPayloadBytes = measureMsgPack(batch.snapshot);
-				report.expectedBytes = batch.snapshotPayloadBytes;
-				report.actualBytes = batch.snapshotPayloadBytes;
-				FreshResult snapshotSizeResult = checkPayloadSize(
-				    batch.snapshotPayloadBytes,
-				    _config.maxSnapshotBytes,
-				    "snapshot"
-				);
-				if (!snapshotSizeResult) {
-					return snapshotSizeResult;
-				}
-				if (!FreshAddRequiredBytes(requiredBytes, FreshSlotHeaderSize) ||
-				    !FreshAddRequiredBytes(requiredBytes, batch.snapshotPayloadBytes)) {
-					return FreshResult::failure(FreshStatus::SizeLimitExceeded, "sync size calculation overflow");
-				}
-			}
-
-			activeBatches.push_back(std::move(batch));
+			FreshModelSyncBatch model;
+			model.state = state;
+			model.name = entry.first;
+			model.storageId = state->storageId;
+			model.type = state->type;
+			model.dropped = state->dropped;
+			model.storageEpoch = state->storageEpoch;
+			model.maxSnapshotBytes = _config.maxSnapshotBytes;
+			models.push_back(std::move(model));
 		}
-		if (!shouldWriteManifest && activeBatches.empty() && droppedBatches.empty()) {
-			return FreshResult::success("nothing dirty");
-		}
+	}
+
+	const auto startWork = [&] {
+		if (hadWork) return;
 		hadWork = true;
-	}
-
-	emitEvent({.type = FreshEventType::SyncStarted, .result = FreshResult::success("sync started")});
-
-	FreshResult last = FreshResult::success("nothing dirty");
-	report.stage = FreshSyncStage::Preflight;
-	report.payload = FreshSyncPayload::None;
-	report.modelName.clear();
-	report.expectedBytes = requiredBytes;
-	report.actualBytes = requiredBytes;
-	report.limitBytes = 0;
-	report.attemptedWrite = false;
-	FreshResult spaceResult = checkFreeSpace(requiredBytes);
-	if (!spaceResult) {
-		return spaceResult;
-	}
-
-	// Active storage is made durable before a manifest can point at it.
-	for (const FreshModelSyncBatch &batch : activeBatches) {
-		FreshModelSyncResult syncResult = FreshWriteActiveModelBatch(
-		    batch, report, _config.maxJournalRecordBytes, background != nullptr
-		);
-		{
-			FreshLock lock(*_mutex);
-			auto state = std::static_pointer_cast<FreshModel::State>(batch.state);
-			size_t recordsPopped = 0;
-			while (recordsPopped < syncResult.recordsWritten && !state->pending.empty() &&
-			       state->pending.front().sequence == batch.records[recordsPopped].sequence) {
-				state->pending.pop_front();
-				recordsPopped++;
-			}
-
-			if (state->storageEpoch == batch.storageEpoch) {
-				if (syncResult.snapshotWritten) {
-					state->recordsSinceSnapshot = 0;
-					state->bytesSinceSnapshot = 0;
-					state->checkpointSequence = batch.checkpointSequence;
-				} else {
-					if (syncResult.recordsWritten > UINT32_MAX - state->recordsSinceSnapshot) {
-						state->snapshotRequired = true;
-					} else {
-						state->recordsSinceSnapshot += static_cast<uint32_t>(syncResult.recordsWritten);
-					}
-					if (syncResult.bytesWritten > std::numeric_limits<size_t>::max() - state->bytesSinceSnapshot) {
-						state->snapshotRequired = true;
-					} else {
-						state->bytesSinceSnapshot += syncResult.bytesWritten;
-					}
-				}
-			}
-
-			if (syncResult.result && state->storageEpoch == batch.storageEpoch) {
-				if (syncResult.snapshotWritten) {
-					state->snapshotRequired = false;
-				}
-				state->dirty = state->dropped || !state->pending.empty() || state->snapshotRequired;
-			} else {
-				if (syncResult.snapshotWritten && state->storageEpoch == batch.storageEpoch) {
-					state->snapshotRequired = true;
-				}
-				state->dirty = true;
-			}
-		}
-
-		last = syncResult.result;
-		if (!last) {
-			return last;
-		}
-	}
-
-	// The manifest is the commit point for create, rename, drop, and import.
-	if (shouldWriteManifest) {
-		report.stage = FreshSyncStage::ManifestWrite;
-		report.payload = FreshSyncPayload::Manifest;
-		report.modelName.clear();
-		report.expectedBytes = manifestPayloadBytes;
-		report.actualBytes = manifestPayloadBytes;
-		report.limitBytes = FreshMaxPersistedPayloadBytes;
-		report.attemptedWrite = false;
-		last = writeManifest(manifest, manifestPayloadBytes, &report);
-		{
-			FreshLock lock(*_mutex);
-			if (last && _manifestEpoch == manifestEpoch) {
-				_manifestDirty = false;
-			}
-		}
-		if (!last) {
-			return last;
-		}
-	}
-
-	// Once the committed manifest no longer references a dropped model, its
-	// immutable storage directory can be removed without risking data loss.
-	for (const FreshModelSyncBatch &batch : droppedBatches) {
-		report.stage = FreshSyncStage::Cleanup;
-		report.payload = FreshSyncPayload::None;
-		report.modelName = batch.name;
+		emitEvent({.type = FreshEventType::SyncStarted, .result = FreshResult::success("sync started")});
+	};
+	const auto describe = [&](FreshSyncStage stage, FreshSyncPayload payload,
+	                          const std::string &name, size_t limit = 0) {
+		report.stage = stage;
+		report.payload = payload;
+		report.modelName = name;
 		report.expectedBytes = 0;
 		report.actualBytes = 0;
-		report.limitBytes = 0;
+		report.limitBytes = limit;
 		report.attemptedWrite = false;
-		FreshModelSyncResult syncResult = FreshDeleteModelBatch(batch, report);
+	};
+	const auto stale = [](const FreshModelSyncBatch &model, const FreshModel::State &state) {
+		return state.dropped || state.storageEpoch != model.storageEpoch;
+	};
+	const auto needsCheckpoint = [&](const FreshModel::State &state) {
+		return (force && state.durableSequence > state.checkpointSequence) ||
+		    (paged && state.durableSequence > state.checkpointSequence &&
+		     (FreshShouldCheckpointRecords(state.recordsSinceSnapshot, 0, _config.snapshotRecordThreshold) ||
+		      FreshShouldCheckpointBytes(state.bytesSinceSnapshot, 0, _config.snapshotBytesThreshold)));
+	};
+	const auto ready = [&](const FreshModel::State &state) {
+		if (!state.hasDurableBaseline || state.snapshotRequired) {
+			return !paged || state.checkpointRetry.ready(millis());
+		}
+		return (!state.pending.empty() && (!paged || state.journalRetry.ready(millis()))) ||
+		    (needsCheckpoint(state) && (!paged || state.checkpointRetry.ready(millis())));
+	};
+
+	const auto syncModel = [&](FreshModelSyncBatch &model,
+	                           const std::shared_ptr<FreshModel::State> &state) -> FreshResult {
+		startWork();
+		model.path = modelPath(model.storageId);
+		model.journalPath = modelFile(model.storageId, FreshJournalFile);
+		bool repair = false;
 		{
 			FreshLock lock(*_mutex);
-			auto state = std::static_pointer_cast<FreshModel::State>(batch.state);
-			if (syncResult.result && state->storageEpoch == batch.storageEpoch && state->dropped) {
-				state->dirty = false;
-				state->pending.clear();
-				state->snapshotRequired = false;
-				auto found = _models.find(batch.name);
-				if (found != _models.end() && found->second == state) {
-					_models.erase(found);
+			repair = !state->hasDurableBaseline || state->snapshotRequired;
+		}
+
+		// The pending deque remains authoritative until the corresponding prefix
+		// has been synchronized. Capture only one page of shared records at a time.
+		while (!repair) {
+			std::vector<FreshPendingRecord> pending;
+			pending.reserve(FreshBackgroundJournalRecords);
+			size_t pendingBytes = 0;
+			{
+				FreshLock lock(*_mutex);
+				if (stale(model, *state)) return FreshResult::success();
+				if (paged && !state->journalRetry.ready(millis())) break;
+				for (const FreshPendingRecord &entry : state->pending) {
+					if (entry.sequence > cutoff || pending.size() == FreshBackgroundJournalRecords) break;
+					const size_t bytes = entry.preparedJournalBytes - 1 +
+					    FreshMessagePackSequenceBytes(entry.sequence);
+					if (!pending.empty() && (pendingBytes >= FreshBackgroundJournalBytes ||
+					    bytes > FreshBackgroundJournalBytes - pendingBytes)) break;
+					pendingBytes += bytes;
+					pending.push_back(entry);
 				}
+			}
+			if (pending.empty()) break;
+
+			FreshModelSyncResult written;
+			written.result = [&]() -> FreshResult {
+				model.records.clear();
+				model.records.reserve(pending.size());
+				for (const FreshPendingRecord &entry : pending) {
+					describe(FreshSyncStage::Preflight, FreshSyncPayload::Journal, model.name,
+					         _config.maxJournalRecordBytes);
+					JsonDocument json(&FreshJsonAllocator());
+					FreshResult result = recordToJson(entry, json);
+					if (!result) return result;
+					const size_t bytes = measureMsgPack(json);
+					report.expectedBytes = report.actualBytes = bytes;
+					result = checkPayloadSize(bytes, _config.maxJournalRecordBytes, "journal record");
+					if (!result) return result;
+					FreshJournalSyncRecord record;
+					record.sequence = entry.sequence;
+					record.op = entry.op;
+					result = FreshAllocateBuffer(record.payload, bytes, "journal record",
+					                             FreshAllocationCategory::JournalPayload);
+					if (!result) return result;
+					if (serializeMsgPack(json, record.payload.data(), bytes) != bytes) {
+						return FreshResult::failure(FreshStatus::InternalError, "failed to serialize journal record");
+					}
+					model.records.push_back(std::move(record));
+				}
+				FreshResult space = checkFreeSpace(pendingBytes + pending.size() * FreshJournalHeaderSize);
+				if (!space) return space;
+				written = FreshWriteJournalPage(model, report, _config.maxJournalRecordBytes, background != nullptr);
+				return written.result;
+			}();
+			{
+				FreshLock lock(*_mutex);
+				if (stale(model, *state)) return FreshResult::success();
+				for (size_t index = 0; index < written.recordsWritten; ++index) {
+					if (state->pending.empty() || state->pending.front().sequence != pending[index].sequence) {
+						return FreshResult::failure(FreshStatus::InternalError, "journal prefix changed during sync");
+					}
+					state->durableSequence = state->pending.front().sequence;
+					state->pending.pop_front();
+				}
+				state->recordsSinceSnapshot += static_cast<uint32_t>(std::min<size_t>(
+				    written.recordsWritten, UINT32_MAX - state->recordsSinceSnapshot));
+				state->bytesSinceSnapshot += std::min(
+				    written.bytesWritten, SIZE_MAX - state->bytesSinceSnapshot);
+				if (written.result) {
+					state->journalRetry = {};
+				} else {
+					state->journalRetry.fail(_config.syncIntervalMS);
+					if (report.stage == FreshSyncStage::JournalWrite && report.attemptedWrite) {
+						// A write or sync failure may have left an unreadable tail.
+						state->snapshotRequired = true;
+						state->checkpointRetry = state->journalRetry;
+					}
+				}
+				state->dirty = state->snapshotRequired || !state->pending.empty();
+			}
+			model.records.clear();
+			if (!written.result) return written.result;
+			if (paged) break;
+		}
+
+		std::vector<FreshDocument> documents;
+		{
+			FreshLock lock(*_mutex);
+			if (stale(model, *state)) return FreshResult::success();
+			if (paged && !state->checkpointRetry.ready(millis())) return FreshResult::success();
+			if (!repair && !needsCheckpoint(*state)) return FreshResult::success();
+			model.checkpointSequence = repair ? state->lastSequence : state->durableSequence;
+			if (repair) FreshCaptureSnapshotDocuments(*state, documents);
+		}
+		describe(FreshSyncStage::Preflight, FreshSyncPayload::Snapshot, model.name, model.maxSnapshotBytes);
+		bool snapshotWritten = false;
+		bool needsRepair = false;
+		FreshResult checkpoint = [&]() -> FreshResult {
+			if (!repair) {
+				// Replay into private state without updating the live sequence allocator.
+				auto replay = std::make_shared<FreshModel::State>();
+				replay->storageId = model.storageId;
+				replay->type = model.type;
+				FreshResult result = loadSnapshot(replay, false);
+				if (!result) {
+					needsRepair = result.status == FreshStatus::CorruptData;
+					return result;
+				}
+				result = loadJournal(replay, false);
+				if (!result) {
+					needsRepair = result.status == FreshStatus::CorruptData;
+					return result;
+				}
+				if (FreshLoadStatusFromResult(result) == FreshLoadStatus::LoadedWithRecoveredJournal ||
+				    replay->lastSequence != model.checkpointSequence) {
+					needsRepair = true;
+					return FreshResult::failure(FreshStatus::CorruptData, "checkpoint replay did not reach a clean durable sequence");
+				}
+				FreshCaptureSnapshotDocuments(*replay, documents);
+			}
+			FreshResult result = FreshBuildSnapshot(model, documents, report, background != nullptr);
+			if (!result) return result;
+			result = checkFreeSpace(FreshSlotHeaderSize + model.snapshotPayloadBytes);
+			if (!result) return result;
+			report.stage = FreshSyncStage::SnapshotWrite;
+			return FreshWriteSnapshotBatch(model, snapshotWritten, report);
+		}();
+		model.snapshot.clear();
+		{
+			FreshLock lock(*_mutex);
+			if (stale(model, *state)) return FreshResult::success();
+			if (snapshotWritten) {
+				state->hasDurableBaseline = true;
+				state->checkpointSequence = model.checkpointSequence;
+				state->durableSequence = model.checkpointSequence;
+				state->recordsSinceSnapshot = 0;
+				state->bytesSinceSnapshot = 0;
+			}
+			if (checkpoint) {
+				state->snapshotRequired = false;
+				state->checkpointRetry = {};
+				if (repair) state->journalRetry = {};
 			} else {
-				state->dirty = true;
+				state->snapshotRequired = state->snapshotRequired || needsRepair || snapshotWritten;
+				state->checkpointRetry.fail(_config.syncIntervalMS);
+			}
+			state->dirty = state->snapshotRequired || !state->pending.empty();
+		}
+		// Retire a repaired journal in short batches. Destroy the records after
+		// releasing the lock, since they may own the last reference to old JSON.
+		if (repair && snapshotWritten) {
+			std::vector<FreshPendingRecord> retired;
+			retired.reserve(FreshBackgroundJournalRecords);
+			for (;;) {
+				{
+					FreshLock lock(*_mutex);
+					if (stale(model, *state)) break;
+					while (retired.size() < FreshBackgroundJournalRecords && !state->pending.empty() &&
+					       state->pending.front().sequence <= model.checkpointSequence) {
+						retired.push_back(std::move(state->pending.front()));
+						state->pending.pop_front();
+					}
+					state->dirty = state->snapshotRequired || !state->pending.empty();
+				}
+				if (retired.empty()) break;
+				retired.clear();
 			}
 		}
-		last = syncResult.result;
-		if (!last) {
-			return last;
+		return checkpoint;
+	};
+
+	FreshResult firstFailure = FreshResult::success();
+	FreshSyncReport firstReport;
+	const auto rememberFailure = [&](const FreshResult &result) {
+		if (firstFailure && !result) {
+			firstFailure = result;
+			firstReport = report;
+		}
+	};
+	auto current = paged ? std::upper_bound(
+	    models.begin(), models.end(), background->afterModel,
+	    [](const std::string &name, const FreshModelSyncBatch &model) { return name < model.name; }
+	) : models.begin();
+	for (size_t visited = 0; visited < models.size(); ++visited) {
+		if (current == models.end()) current = models.begin();
+		FreshModelSyncBatch &model = *current++;
+		const auto state = std::static_pointer_cast<FreshModel::State>(model.state);
+		{
+			FreshLock lock(*_mutex);
+			if (stale(model, *state) || !ready(*state)) continue;
+		}
+		rememberFailure(syncModel(model, state));
+		if (paged) {
+			background->afterModel = model.name;
+			break;
 		}
 	}
 
-	emitEvent({.type = FreshEventType::SyncFinished, .result = last});
-	return last;
+	bool publishManifest = false;
+	{
+		FreshLock lock(*_mutex);
+		publishManifest = _manifestDirty && _manifestEpoch == manifestEpoch &&
+		    std::all_of(models.begin(), models.end(), [](const FreshModelSyncBatch &model) {
+			    return model.dropped ||
+			        std::static_pointer_cast<FreshModel::State>(model.state)->hasDurableBaseline;
+		    });
+	}
+	if (publishManifest) {
+		startWork();
+		describe(FreshSyncStage::Preflight, FreshSyncPayload::Manifest, {}, FreshMaxPersistedPayloadBytes);
+		JsonDocument manifest(&FreshJsonAllocator());
+		FreshResult result = FreshBuildSyncManifest(models, manifest);
+		if (!result) return result;
+		const size_t bytes = measureMsgPack(manifest);
+		report.expectedBytes = report.actualBytes = bytes;
+		result = checkPayloadSize(bytes, FreshMaxPersistedPayloadBytes, "manifest");
+		if (!result) return result;
+		result = checkFreeSpace(FreshSlotHeaderSize + bytes);
+		if (!result) return result;
+		report.stage = FreshSyncStage::ManifestWrite;
+		result = writeManifest(manifest, bytes, &report);
+		if (!result) return result;
+		FreshLock lock(*_mutex);
+		if (_manifestEpoch == manifestEpoch) _manifestDirty = false;
+	}
+	for (const FreshModelSyncBatch &model : models) {
+		if (!model.dropped) continue;
+		const auto state = std::static_pointer_cast<FreshModel::State>(model.state);
+		{
+			FreshLock lock(*_mutex);
+			if (_manifestDirty || _manifestEpoch != manifestEpoch ||
+			    (paged && !state->journalRetry.ready(millis()))) continue;
+		}
+		startWork();
+		describe(FreshSyncStage::Cleanup, FreshSyncPayload::None, model.name);
+		FreshModelSyncBatch cleanup;
+		cleanup.path = modelPath(model.storageId);
+		cleanup.journalPath = modelFile(model.storageId, FreshJournalFile);
+		const FreshResult result = model.storageId.empty()
+		    ? FreshResult::success() : FreshDeleteModelBatch(cleanup, report).result;
+		{
+			FreshLock lock(*_mutex);
+			if (result) {
+				auto found = _models.find(model.name);
+				if (found != _models.end() && found->second == state) _models.erase(found);
+			} else {
+				state->journalRetry.fail(_config.syncIntervalMS);
+			}
+		}
+		rememberFailure(result);
+	}
+
+	if (paged) {
+		FreshLock lock(*_mutex);
+		background->moreWork = std::any_of(_models.begin(), _models.end(), [&](const auto &entry) {
+			return !entry.second->dropped && ready(*entry.second);
+		});
+	}
+	if (!firstFailure) {
+		report = std::move(firstReport);
+		if (background != nullptr) background->modelFailure = true;
+		return firstFailure;
+	}
+	const FreshResult result = FreshResult::success(hadWork ? "database synced" : "nothing dirty");
+	if (hadWork) emitEvent({.type = FreshEventType::SyncFinished, .result = result});
+	return result;
 }
 
 FreshResult Fresh::flush() {
