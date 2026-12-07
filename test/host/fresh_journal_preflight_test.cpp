@@ -500,9 +500,11 @@ void testTornJournalIsRepairedBeforeAppend(const std::string &path) {
     ok(db.flush(), "publish torn journal baselines");
     createRecord(first.model, "durable-prefix");
     ok(db.flush(), "sync prefix before torn journal");
+    createRecord(first.model, "before-torn-record");
     createRecord(first.model, "torn");
+    createRecord(first.model, "after-torn-record");
     createRecord(other.model, "independent");
-    FreshTestInjectPartialJournalWrite();
+    FreshTestInjectPartialJournalWrite(2);
     auto result = db.flush();
     check(!result && result.status == FreshStatus::FileSystemError, "partial journal write was accepted");
     const auto failure = db.diagnostics().lastSyncFailure;
@@ -514,11 +516,58 @@ void testTornJournalIsRepairedBeforeAppend(const std::string &path) {
     ok(db.flush(), "append after journal repair");
     ok(db.deinit(FreshDeinitOptions{.sync = false}), "close repaired journal");
     ok(db.init("/torn-journal", cfg, std::make_unique<HostStorage>(path)), "reopen repaired journal");
-    for (const char *id : {"durable-prefix", "torn", "captured-by-repair", "after-repair"}) {
+    for (const char *id : {
+             "durable-prefix", "before-torn-record", "torn", "after-torn-record",
+             "captured-by-repair", "after-repair"
+         }) {
         ok(db.model("First").findById(id), id);
     }
     ok(db.model("Other").findById("independent"), "replay independent model");
     ok(db.deinit(FreshDeinitOptions{.sync = false}), "close restored journal");
+}
+
+void testJournalPageSync(const std::string &path) {
+    Fresh db;
+    FreshConfig cfg = testConfig();
+    ok(db.init("/page-sync", cfg, std::make_unique<HostStorage>(path)), "init page sync");
+    auto stream = db.createModel("Audit", FreshModelType::Stream);
+    ok(stream, "create Audit");
+    ok(db.flush(), "publish page sync baseline");
+
+    const auto append = [&](unsigned ordinal) {
+        JsonDocument entry;
+        entry["ordinal"] = ordinal;
+        ok(stream.model.append(entry), "append stream record");
+    };
+    for (unsigned ordinal = 1; ordinal <= 17; ++ordinal) append(ordinal);
+    const auto syncsBefore = FreshTestJournalSyncCount();
+    ok(db.flush(), "sync two journal pages");
+    check(FreshTestJournalSyncCount() == syncsBefore + 2, "expected one sync per bounded page");
+
+    append(18);
+    append(19);
+    FreshTestInjectJournalSyncFailure();
+    const auto failed = db.flush();
+    check(!failed && failed.status == FreshStatus::FileSystemError, "page sync failure was accepted");
+    const auto failure = db.diagnostics().lastSyncFailure;
+    check(failure.modelName == "Audit" && failure.stage == FreshSyncStage::JournalWrite &&
+          failure.attemptedWrite, "failed page sync diagnostics lost context");
+    check(FreshTestJournalSyncCount() == syncsBefore + 3, "expected one sync attempt on the failed page");
+
+    append(20);
+    ok(db.flush(), "repair page after ambiguous flush");
+    append(21);
+    ok(db.flush(), "append after failed page repair");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close page sync fixture");
+    ok(db.init("/page-sync", cfg, std::make_unique<HostStorage>(path)), "reopen page sync fixture");
+    const auto recovered = db.model("Audit").retrieve();
+    ok(recovered, "retrieve recovered stream");
+    check(recovered.affectedCount == 21, "page repair lost or duplicated stream records");
+    const auto entries = recovered.doc.as<JsonArrayConst>();
+    for (size_t index = 0; index < entries.size(); ++index) {
+        check(entries[index]["ordinal"] == index + 1, "expected each stream record in order");
+    }
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close recovered page sync fixture");
 }
 
 } // namespace
@@ -538,6 +587,7 @@ int main(int argc, char **argv) {
         testCheckpointDoesNotBlockCreates((root / "checkpoint").string());
         testOversizedCheckpointKeepsJournalsMoving((root / "large-checkpoint").string());
         testTornJournalIsRepairedBeforeAppend((root / "torn-journal").string());
+        testJournalPageSync((root / "page-sync").string());
         testFailedInitDiagnostics((root / "diagnostics").string());
         std::cout << "Fresh journal preflight host regression: PASS\n";
         return 0;
