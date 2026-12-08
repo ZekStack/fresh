@@ -18,7 +18,9 @@
 namespace {
 std::atomic<bool> injectPersistedSizeMismatch{false};
 std::atomic<bool> injectDurableVerificationFailure{false};
-std::atomic<bool> injectPartialJournalWrite{false};
+std::atomic<size_t> partialJournalWriteRecord{0};
+std::atomic<bool> injectJournalSyncFailure{false};
+std::atomic<size_t> journalSyncCount{0};
 std::atomic<void (*)()> beforeCheckpoint{nullptr};
 }
 
@@ -30,8 +32,16 @@ void FreshTestInjectDurableVerificationFailure() {
 	injectDurableVerificationFailure.store(true);
 }
 
-void FreshTestInjectPartialJournalWrite() {
-	injectPartialJournalWrite.store(true);
+void FreshTestInjectPartialJournalWrite(std::size_t record) {
+	partialJournalWriteRecord.store(record);
+}
+
+void FreshTestInjectJournalSyncFailure() {
+	injectJournalSyncFailure.store(true);
+}
+
+std::size_t FreshTestJournalSyncCount() {
+	return journalSyncCount.load();
 }
 
 void FreshTestBeforeCheckpoint(void (*callback)()) {
@@ -498,48 +508,17 @@ FreshResult FreshBuildSyncManifest(const std::vector<FreshModelSyncBatch> &model
 	return FreshValidateManifestPayload(manifest);
 }
 
-FreshResult FreshWriteJournalRecord(
-    const FreshModelSyncBatch &batch,
-    const FreshJournalSyncRecord &record,
-    FreshSyncReport &report
-) {
-	if (record.payload.empty() || record.payload.size() > UINT32_MAX ||
-	    record.payload.size() > FreshMaxPersistedPayloadBytes) {
-		return FreshResult::failure(FreshStatus::SizeLimitExceeded, "journal record payload is too large");
-	}
-	bool directoryExists = false;
-	FreshResult existsResult = FreshFS.exists(batch.path.c_str(), directoryExists);
-	if (!existsResult) return existsResult;
-	if (!directoryExists && !FreshFS.mkdir(batch.path.c_str())) {
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to create model directory");
-	}
-
-	File file = FreshFS.open(batch.journalPath.c_str(), "a");
-	if (!file) {
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to open journal");
-	}
-	report.attemptedWrite = true;
-
+FreshResult FreshWriteJournalRecord(File &file, const FreshJournalSyncRecord &record) {
 	FreshWriteU32(file, FreshJournalMagic);
-#if defined(FRESH_TESTING)
-	if (injectPartialJournalWrite.exchange(false)) {
-		(void)file.syncAndClose();
-		return FreshResult::failure(FreshStatus::FileSystemError, "injected partial journal write");
-	}
-#endif
 	FreshWriteU16(file, FreshJournalVersion);
 	file.write(static_cast<uint8_t>(record.op));
 	file.write(static_cast<uint8_t>(0));
 	FreshWriteU32(file, static_cast<uint32_t>(record.payload.size()));
 	FreshWriteU32(file, FreshChecksum(record.payload.data(), record.payload.size()));
-	const size_t written = file.write(record.payload.data(), record.payload.size());
-	const bool writeFailed = file.getWriteError() != 0;
-	FreshResult durabilityResult = file.syncAndClose();
-
-	if (writeFailed || written != record.payload.size()) {
+	if (file.write(record.payload.data(), record.payload.size()) != record.payload.size() ||
+	    file.getWriteError() != 0) {
 		return FreshResult::failure(FreshStatus::FileSystemError, "failed to write journal");
 	}
-	if (!durabilityResult) return durabilityResult;
 	return FreshResult::success("journal record written");
 }
 
@@ -607,31 +586,65 @@ FreshResult FreshWriteSnapshotBatch(
 FreshModelSyncResult FreshWriteJournalPage(
     const FreshModelSyncBatch &batch,
     FreshSyncReport &report,
-    size_t maxJournalRecordBytes,
-    bool background
+    size_t maxJournalRecordBytes
 ) {
 	FreshModelSyncResult result;
-	result.result = FreshResult::success("model synced");
-	size_t writtenItems = 0;
+	report.stage = FreshSyncStage::JournalWrite;
+	report.payload = FreshSyncPayload::Journal;
+	report.modelName = batch.name;
+	report.limitBytes = maxJournalRecordBytes;
+	report.attemptedWrite = false;
 
-	for (const FreshJournalSyncRecord &record : batch.records) {
-		FreshPaceBackgroundSync(background, writtenItems);
-		report.stage = FreshSyncStage::JournalWrite;
-		report.payload = FreshSyncPayload::Journal;
-		report.modelName = batch.name;
-		report.expectedBytes = record.payload.size();
-		report.actualBytes = record.payload.size();
-		report.limitBytes = maxJournalRecordBytes;
-		report.attemptedWrite = false;
-		FreshResult writeResult = FreshWriteJournalRecord(batch, record, report);
-		if (!writeResult) {
-			result.result = writeResult;
-			return result;
-		}
-		result.recordsWritten++;
-		result.bytesWritten += record.payload.size();
+	bool directoryExists = false;
+	result.result = FreshFS.exists(batch.path.c_str(), directoryExists);
+	if (!result.result) return result;
+	if (!directoryExists && !FreshFS.mkdir(batch.path.c_str())) {
+		result.result = FreshResult::failure(FreshStatus::FileSystemError, "failed to create model directory");
+		return result;
 	}
 
+	File file = FreshFS.open(batch.journalPath.c_str(), "a");
+	if (!file) {
+		result.result = FreshResult::failure(FreshStatus::FileSystemError, "failed to open journal");
+		return result;
+	}
+
+	size_t payloadBytes = 0;
+#if defined(FRESH_TESTING)
+	const size_t interruptedRecord = partialJournalWriteRecord.exchange(0);
+	size_t recordNumber = 0;
+#endif
+	for (const FreshJournalSyncRecord &record : batch.records) {
+		report.expectedBytes = record.payload.size();
+		report.actualBytes = record.payload.size();
+		report.attemptedWrite = true;
+#if defined(FRESH_TESTING)
+		if (++recordNumber == interruptedRecord) {
+			FreshWriteU32(file, FreshJournalMagic);
+			result.result = FreshResult::failure(FreshStatus::FileSystemError, "injected partial journal write");
+			return result;
+		}
+#endif
+		result.result = FreshWriteJournalRecord(file, record);
+		if (!result.result) return result;
+		payloadBytes += record.payload.size();
+	}
+
+	report.expectedBytes = report.actualBytes = payloadBytes;
+	report.limitBytes = 0;
+	result.result = file.syncAndClose();
+#if defined(FRESH_TESTING)
+	journalSyncCount.fetch_add(1);
+	if (injectJournalSyncFailure.exchange(false)) {
+		result.result = FreshResult::failure(FreshStatus::FileSystemError, "injected journal sync failure");
+	}
+#endif
+	// A failed append or flush may have reached disk in part. Let the caller
+	// repair from live state before appending again and retire none of this page.
+	if (result.result) {
+		result.recordsWritten = batch.records.size();
+		result.bytesWritten = payloadBytes;
+	}
 	return result;
 }
 
@@ -1442,7 +1455,7 @@ FreshResult Fresh::syncDirtyImpl(
 				}
 				FreshResult space = checkFreeSpace(pendingBytes + pending.size() * FreshJournalHeaderSize);
 				if (!space) return space;
-				written = FreshWriteJournalPage(model, report, _config.maxJournalRecordBytes, background != nullptr);
+				written = FreshWriteJournalPage(model, report, _config.maxJournalRecordBytes);
 				return written.result;
 			}();
 			{
@@ -1472,6 +1485,7 @@ FreshResult Fresh::syncDirtyImpl(
 				state->dirty = state->snapshotRequired || !state->pending.empty();
 			}
 			model.records.clear();
+			if (background != nullptr && report.attemptedWrite) vTaskDelay(1);
 			if (!written.result) return written.result;
 			if (paged) break;
 		}
