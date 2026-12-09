@@ -193,7 +193,8 @@ FreshResult FreshModel::create(JsonDocument &doc) {
 	record.op = FreshJournalOp::Create;
 	record.sequence = 1; // placeholder sequence
 	record.id = id;
-	record.doc = std::move(candidate);
+	result = record.doc.assign(std::move(candidate), _owner->_config.memory.allocation);
+	if (!result) return result;
 	result = FreshBuildJournalRecord(*_owner, record, _owner->_config.maxJournalRecordBytes);
 	if (!result) return result;
 
@@ -285,7 +286,8 @@ FreshResult FreshModel::append(JsonDocument &doc, const FreshStreamAppendOptions
 	record.op = FreshJournalOp::Append;
 	record.sequence = 1; // placeholder sequence
 	record.maxEntries = options.maxEntries;
-	record.doc = std::move(stored);
+	result = record.doc.assign(std::move(stored), _owner->_config.memory.allocation);
+	if (!result) return result;
 	result = FreshBuildJournalRecord(*_owner, record, _owner->_config.maxJournalRecordBytes);
 	if (!result) return result;
 
@@ -494,7 +496,8 @@ FreshResult FreshModel::updateById(
     record.op = FreshJournalOp::Update;
     record.sequence = 1; // placeholder sequence
     record.id = id;
-    record.doc = std::move(candidate);
+    result = record.doc.assign(std::move(candidate), _owner->_config.memory.allocation);
+    if (!result) return result;
     result = FreshBuildJournalRecord(*_owner, record, _owner->_config.maxJournalRecordBytes);
     if (!result) return result;
 
@@ -653,7 +656,8 @@ FreshResult FreshModel::update(
 		candidate.record.op = FreshJournalOp::Update;
 		candidate.record.sequence = 1; // placeholder sequence
 		candidate.record.id = entry.id;
-		candidate.record.doc = std::move(replacement);
+		result = candidate.record.doc.assign(std::move(replacement), _owner->_config.memory.allocation);
+		if (!result) return result;
 		result = FreshBuildJournalRecord(
 		    *_owner,
 		    candidate.record,

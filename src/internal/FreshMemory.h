@@ -16,6 +16,7 @@ enum class FreshAllocationCategory : uint8_t {
 	JournalPayload,
 	DurableSlotPayload,
 	BackupBuffer,
+	Record,
 };
 
 // Fresh uses process-lifetime ArduinoJson allocators, one for each Strata
