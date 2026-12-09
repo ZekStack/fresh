@@ -204,6 +204,19 @@ void testSharedRecordLifetime() {
     second.get();
 }
 
+void testRecordIndexPlacement() {
+    using Allocator = FreshModel::State::RecordIndex::allocator_type;
+    for (auto placement : {Strata::Placement::PreferExternal, Strata::Placement::Internal}) {
+        FreshModel::State model(placement);
+        check(model.docs.get_allocator() == Allocator{placement}, "record index lost its allocation policy");
+
+        FreshModel::State::RecordIndex snapshot(model.docs.get_allocator());
+        auto &record = snapshot["item"];
+        model.docs = std::move(snapshot);
+        check(&model.docs.at("item") == &record, "installing a snapshot reallocated its record node");
+    }
+}
+
 void testRecordAllocationFailure(const std::string &path) {
     Fresh db;
     const FreshConfig cfg = testConfig();
@@ -658,6 +671,7 @@ int main(int argc, char **argv) {
         const std::filesystem::path root(argv[1]);
         testSequenceChecks();
         testSharedRecordLifetime();
+        testRecordIndexPlacement();
         testRecordAllocationFailure((root / "record-memory").string());
         testMutations((root / "mutations").string());
         testOversizeAtomicity((root / "limits").string());

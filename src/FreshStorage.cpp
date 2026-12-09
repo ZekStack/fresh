@@ -802,7 +802,7 @@ FreshResult Fresh::readManifest() {
 		if (_models.find(name) != _models.end() || !storageIds.insert(storageId).second) {
 			return FreshResult::failure(FreshStatus::CorruptData, "manifest contains duplicate model metadata");
 		}
-		auto state = std::make_shared<FreshModel::State>();
+		auto state = std::make_shared<FreshModel::State>(_config.memory.allocation);
 		state->name = name;
 		state->storageId = storageId;
 		state->type = FreshModelTypeFromString(type);
@@ -973,7 +973,8 @@ FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state,
 		return semanticResult;
 	}
 
-	std::map<std::string, FreshDocument> loadedDocs;
+	// Match the live index so installing the snapshot can transfer the nodes.
+	FreshModel::State::RecordIndex loadedDocs(state->docs.get_allocator());
 	std::deque<FreshDocument> loadedStreamEntries;
 	if (state->type == FreshModelType::Stream) {
 		for (JsonVariantConst entry : snapshotSlot.payload["entries"].as<JsonArrayConst>()) {
@@ -1516,7 +1517,7 @@ FreshResult Fresh::syncDirtyImpl(
 		FreshResult checkpoint = [&]() -> FreshResult {
 			if (!repair) {
 				// Replay into private state without updating the live sequence allocator.
-				auto replay = std::make_shared<FreshModel::State>();
+				auto replay = std::make_shared<FreshModel::State>(_config.memory.allocation);
 				replay->storageId = model.storageId;
 				replay->type = model.type;
 				FreshResult result = loadSnapshot(replay, false);
