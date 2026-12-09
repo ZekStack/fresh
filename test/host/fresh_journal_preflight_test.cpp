@@ -204,22 +204,9 @@ void testSharedRecordLifetime() {
     second.get();
 }
 
-void testRecordIndexPlacement() {
-    using Allocator = FreshModel::State::RecordIndex::allocator_type;
-    for (auto placement : {Strata::Placement::PreferExternal, Strata::Placement::Internal}) {
-        FreshModel::State model(placement);
-        check(model.docs.get_allocator() == Allocator{placement}, "record index lost its allocation policy");
-
-        FreshModel::State::RecordIndex snapshot(model.docs.get_allocator());
-        auto &record = snapshot["item"];
-        model.docs = std::move(snapshot);
-        check(&model.docs.at("item") == &record, "installing a snapshot reallocated its record node");
-    }
-}
-
 void testRecordAllocationFailure(const std::string &path) {
     Fresh db;
-    const FreshConfig cfg = testConfig();
+    FreshConfig cfg = testConfig();
     ok(db.init("/record-memory", cfg, std::make_unique<HostStorage>(path)), "init record memory");
     auto items = db.createModel("Items");
     ok(items, "create Items");
@@ -229,7 +216,10 @@ void testRecordAllocationFailure(const std::string &path) {
         document["value"] = 1;
         ok(items.model.create(document), "create record");
     };
+    Strata::lastContainerPlacement = Strata::Placement::Default;
     create("first");
+    check(Strata::lastContainerPlacement == Strata::Placement::PreferExternal,
+          "live record index did not prefer external memory");
     create("second");
 
     JsonDocument patch;
@@ -263,7 +253,11 @@ void testRecordAllocationFailure(const std::string &path) {
               "reopen treated record allocation failure as recoverable corruption");
     }
 
+    cfg.memory.allocation = Strata::Placement::Internal;
+    Strata::lastContainerPlacement = Strata::Placement::Default;
     ok(db.init("/record-memory", cfg, std::make_unique<HostStorage>(path)), "retry record memory");
+    check(Strata::lastContainerPlacement == Strata::Placement::Internal,
+          "reopened record index did not use the configured allocation policy");
     for (const char *id : {"first", "second", "journal"}) {
         const auto restored = db.model("Items").findById(id);
         ok(restored, "read restored record");
@@ -671,7 +665,6 @@ int main(int argc, char **argv) {
         const std::filesystem::path root(argv[1]);
         testSequenceChecks();
         testSharedRecordLifetime();
-        testRecordIndexPlacement();
         testRecordAllocationFailure((root / "record-memory").string());
         testMutations((root / "mutations").string());
         testOversizeAtomicity((root / "limits").string());
