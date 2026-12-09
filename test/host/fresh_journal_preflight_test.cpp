@@ -206,7 +206,7 @@ void testSharedRecordLifetime() {
 
 void testRecordAllocationFailure(const std::string &path) {
     Fresh db;
-    const FreshConfig cfg = testConfig();
+    FreshConfig cfg = testConfig();
     ok(db.init("/record-memory", cfg, std::make_unique<HostStorage>(path)), "init record memory");
     auto items = db.createModel("Items");
     ok(items, "create Items");
@@ -216,7 +216,10 @@ void testRecordAllocationFailure(const std::string &path) {
         document["value"] = 1;
         ok(items.model.create(document), "create record");
     };
+    Strata::lastContainerPlacement = Strata::Placement::Default;
     create("first");
+    check(Strata::lastContainerPlacement == Strata::Placement::PreferExternal,
+          "live record index did not prefer external memory");
     create("second");
 
     JsonDocument patch;
@@ -250,7 +253,11 @@ void testRecordAllocationFailure(const std::string &path) {
               "reopen treated record allocation failure as recoverable corruption");
     }
 
+    cfg.memory.allocation = Strata::Placement::Internal;
+    Strata::lastContainerPlacement = Strata::Placement::Default;
     ok(db.init("/record-memory", cfg, std::make_unique<HostStorage>(path)), "retry record memory");
+    check(Strata::lastContainerPlacement == Strata::Placement::Internal,
+          "reopened record index did not use the configured allocation policy");
     for (const char *id : {"first", "second", "journal"}) {
         const auto restored = db.model("Items").findById(id);
         ok(restored, "read restored record");

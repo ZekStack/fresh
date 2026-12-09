@@ -1136,7 +1136,7 @@ FreshModelResult Fresh::createModel(const char *modelName, FreshModelType type) 
 			};
 		}
 
-		state = std::make_shared<FreshModel::State>();
+		state = std::make_shared<FreshModel::State>(_config.memory.allocation);
 		if (!state) {
 			return {.result = false, .status = FreshStatus::OutOfMemory, .message = "failed to allocate model state"};
 		}

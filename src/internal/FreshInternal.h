@@ -190,10 +190,17 @@ struct FreshSyncRetry {
 };
 
 struct FreshModel::State {
+	using RecordIndex = std::map<
+	    std::string, FreshDocument, std::less<std::string>,
+	    Strata::Allocator<std::pair<const std::string, FreshDocument>>
+	>;
+
+	explicit State(Strata::Placement placement) : docs(RecordIndex::allocator_type{placement}) {}
+
 	std::string name;
 	std::string storageId;
 	FreshModelType type = FreshModelType::General;
-	std::map<std::string, FreshDocument> docs;
+	RecordIndex docs;
 	std::deque<FreshDocument> streamEntries;
 	std::deque<FreshPendingRecord> pending;
 	FreshResultValidator validator;

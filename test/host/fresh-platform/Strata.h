@@ -31,6 +31,8 @@ template <class T> T *allocateArray(size_t n, Placement p) {
 } // namespace Strata
 
 namespace Strata {
+inline thread_local Placement lastContainerPlacement = Placement::Default;
+
 template <class T> struct Allocator {
 	using value_type = T;
 	Placement placement;
@@ -42,6 +44,7 @@ template <class T> struct Allocator {
 		auto p = allocateArray<T>(n, placement);
 		if (!p)
 			throw std::bad_alloc();
+		lastContainerPlacement = placement;
 		return p;
 	}
 	void deallocate(T *p, size_t) {

@@ -115,7 +115,7 @@ FreshResult Fresh::backupImport(Stream &input, const FreshRestoreOptions &option
 		    if (protectedNames.find(model.name) != protectedNames.end()) {
 			    return FreshResult::failure(FreshStatus::InvalidArgument, "backup contains a protected model");
 		    }
-		    currentModel = std::make_shared<FreshModel::State>();
+		    currentModel = std::make_shared<FreshModel::State>(recordPlacement);
 		    if (!currentModel) {
 			    return FreshResult::failure(FreshStatus::OutOfMemory, "failed to allocate imported model");
 		    }
