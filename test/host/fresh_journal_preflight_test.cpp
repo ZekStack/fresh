@@ -182,6 +182,83 @@ void testOversizeAtomicity(const std::string &path) {
     ok(restored.deinit(FreshDeinitOptions{.sync = false}), "close restored limits");
 }
 
+void testSharedRecordLifetime() {
+    JsonDocument document;
+    document["value"] = 42;
+    FreshDocument record;
+    ok(record.assign(std::move(document), Strata::Placement::PreferExternal),
+       "allocate shared record");
+
+    const auto copyAndRead = [](FreshDocument source) {
+        for (size_t i = 0; i < 1000; ++i) {
+            FreshDocument copy = source;
+            FreshDocument moved = std::move(copy);
+            copy = moved;
+            check(((*copy)["value"] | 0) == 42, "shared record changed during copy or release");
+        }
+    };
+    auto first = std::async(std::launch::async, copyAndRead, record);
+    auto second = std::async(std::launch::async, copyAndRead, record);
+    record = FreshDocument{};
+    first.get();
+    second.get();
+}
+
+void testRecordAllocationFailure(const std::string &path) {
+    Fresh db;
+    const FreshConfig cfg = testConfig();
+    ok(db.init("/record-memory", cfg, std::make_unique<HostStorage>(path)), "init record memory");
+    auto items = db.createModel("Items");
+    ok(items, "create Items");
+    const auto create = [&](const char *id) {
+        JsonDocument document;
+        document["_id"] = id;
+        document["value"] = 1;
+        ok(items.model.create(document), "create record");
+    };
+    create("first");
+    create("second");
+
+    JsonDocument patch;
+    patch["value"] = 2;
+    FreshTestConfigureAllocationFailure(2, FreshAllocationCategory::Record);
+    const auto rejected = items.model.update([](const JsonDocument &) { return true; }, patch);
+    FreshTestResetAllocationFailure();
+    check(!rejected && rejected.status == FreshStatus::OutOfMemory, "batch ignored record allocation failure");
+    for (const char *id : {"first", "second"}) {
+        const auto unchanged = items.model.findById(id);
+        ok(unchanged, "read existing record");
+        check((unchanged.doc["value"] | 0) == 1, "failed batch published a replacement");
+    }
+
+    ok(db.forceSync(), "persist two snapshot records");
+    create("journal");
+    ok(db.flush(), "persist journal record after snapshot");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close record memory fixture");
+
+    for (const size_t failOnCall : {1u, 3u}) {
+        FreshTestConfigureAllocationFailure(failOnCall, FreshAllocationCategory::Record);
+        const auto failed = db.init("/record-memory", cfg, std::make_unique<HostStorage>(path));
+        const auto matchingCalls = FreshTestMatchingAllocationCount();
+        FreshTestResetAllocationFailure();
+        check(!failed && matchingCalls == failOnCall, "reopen ignored record allocation failure");
+        const auto diagnostics = db.diagnostics();
+        check(diagnostics.modelLoads.size() == 1, "reopen lost model diagnostics");
+        const auto &info = diagnostics.modelLoads.front();
+        const auto status = failOnCall == 1 ? info.snapshotStatus : info.journalStatus;
+        check(status == FreshStatus::OutOfMemory && info.status == FreshLoadStatus::FailedToLoad,
+              "reopen treated record allocation failure as recoverable corruption");
+    }
+
+    ok(db.init("/record-memory", cfg, std::make_unique<HostStorage>(path)), "retry record memory");
+    for (const char *id : {"first", "second", "journal"}) {
+        const auto restored = db.model("Items").findById(id);
+        ok(restored, "read restored record");
+        check((restored.doc["value"] | 0) == 1, "retry lost a persisted record or published the failed batch");
+    }
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close retried record memory fixture");
+}
+
 void testFailedInitDiagnostics(const std::string &path) {
     Fresh db;
     FreshConfig cfg = testConfig();
@@ -580,6 +657,8 @@ int main(int argc, char **argv) {
     try {
         const std::filesystem::path root(argv[1]);
         testSequenceChecks();
+        testSharedRecordLifetime();
+        testRecordAllocationFailure((root / "record-memory").string());
         testMutations((root / "mutations").string());
         testOversizeAtomicity((root / "limits").string());
         testBackgroundSync((root / "background").string());

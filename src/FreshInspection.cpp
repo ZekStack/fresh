@@ -205,7 +205,8 @@ FreshResult FreshModel::replaceById(const std::string &id, const JsonDocument &r
 	JsonDocument resultDoc;
 	result = FreshCloneJson(resultDoc, candidate.as<JsonVariantConst>(), "result document");
 	if (!result) return result;
-	record.doc = std::move(candidate);
+	result = record.doc.assign(std::move(candidate), _owner->_config.memory.allocation);
+	if (!result) return result;
 	result = FreshBuildJournalRecord(*_owner, record, _owner->_config.maxJournalRecordBytes);
 	if (!result) return result;
 

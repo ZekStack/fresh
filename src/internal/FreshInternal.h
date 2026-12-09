@@ -2,9 +2,15 @@
 
 #include "../Fresh.h"
 #include "FreshBuffer.h"
+#include "FreshMemory.h"
 #include "FreshMutex.h"
 
+#if defined(__XTENSA__)
+#include <freertos/portmacro.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -12,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 constexpr uint32_t FreshJournalMagic = 0x4c4a5246; // FRJL
@@ -41,22 +48,76 @@ enum class FreshJournalOp : uint8_t {
 class FreshDocument {
   public:
 	FreshDocument() = default;
-	explicit FreshDocument(JsonDocument &&doc)
-	    : _value(std::make_shared<const JsonDocument>(std::move(doc))) {
+	FreshDocument(const FreshDocument &other) noexcept : _storage(other._storage) {
+		if (_storage) _storage->retain();
 	}
-
-	FreshDocument &operator=(JsonDocument &&doc) {
-		*this = FreshDocument(std::move(doc));
+	FreshDocument(FreshDocument &&other) noexcept : _storage(std::exchange(other._storage, nullptr)) {
+	}
+	FreshDocument &operator=(FreshDocument other) noexcept {
+		std::swap(_storage, other._storage);
 		return *this;
 	}
+	~FreshDocument() {
+		if (_storage && _storage->release()) {
+			std::destroy_at(_storage);
+			FreshDeallocate(_storage);
+		}
+	}
 
-	const JsonDocument &operator*() const { return *_value; }
+	[[nodiscard]] FreshResult assign(JsonDocument &&doc, Strata::Placement placement) {
+		void *memory = FreshAllocate(sizeof(Storage), placement, FreshAllocationCategory::Record);
+		if (!memory) return FreshResult::failure(FreshStatus::OutOfMemory, "record storage");
+		FreshDocument record;
+		record._storage = std::construct_at(static_cast<Storage *>(memory), std::move(doc));
+		*this = std::move(record);
+		return FreshResult::success();
+	}
+
+	const JsonDocument &operator*() const { return _storage->doc; }
 
 	template <typename T>
-	T as() const { return _value->as<T>(); }
+	T as() const { return _storage->doc.as<T>(); }
 
   private:
-	std::shared_ptr<const JsonDocument> _value;
+	struct Storage {
+		explicit Storage(JsonDocument &&document) : doc(std::move(document)) {
+		}
+
+		void retain() noexcept {
+#if defined(__XTENSA__)
+			portENTER_CRITICAL(&ownersMux);
+			++owners;
+			portEXIT_CRITICAL(&ownersMux);
+#else
+			owners.fetch_add(1, std::memory_order_relaxed);
+#endif
+		}
+
+		bool release() noexcept {
+#if defined(__XTENSA__)
+			portENTER_CRITICAL(&ownersMux);
+			const bool last = --owners == 0;
+			portEXIT_CRITICAL(&ownersMux);
+			return last;
+#else
+			return owners.fetch_sub(1, std::memory_order_acq_rel) == 1;
+#endif
+		}
+
+#if defined(__XTENSA__)
+		// Native Xtensa atomics cannot target PSRAM. All records share this lock.
+		static inline portMUX_TYPE ownersMux = portMUX_INITIALIZER_UNLOCKED;
+		unsigned owners = 1;
+#else
+#if defined(CONFIG_IDF_TARGET_ESP32P4)
+		static_assert(std::atomic<unsigned>::is_always_lock_free);
+#endif
+		std::atomic<unsigned> owners{1};
+#endif
+		const JsonDocument doc;
+	};
+
+	Storage *_storage = nullptr;
 };
 
 struct FreshPendingRecord {

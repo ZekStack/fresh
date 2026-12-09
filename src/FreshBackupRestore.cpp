@@ -529,6 +529,7 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 
 	uint64_t capturedDatabaseRevision = 0;
 	size_t maxDocumentBytes = 0;
+	Strata::Placement recordPlacement = Strata::Placement::Default;
 	size_t maxSnapshotBytes = 0;
 	std::map<std::string, std::shared_ptr<FreshModel::State>> oldModels;
 	std::map<std::string, uint64_t> oldRevisions;
@@ -564,6 +565,7 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 		}
 		capturedDatabaseRevision = _databaseRevision;
 		maxDocumentBytes = _config.maxDocumentBytes;
+		recordPlacement = _config.memory.allocation;
 		maxSnapshotBytes = _config.maxSnapshotBytes;
 		oldModels = _models;
 		for (const auto &entry : oldModels) oldRevisions[entry.first] = entry.second->revision;
@@ -604,11 +606,14 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 				    return FreshResult::failure(FreshStatus::ValidationFailed, validation.message.c_str());
 			    }
 		    }
+		    FreshDocument record;
+		    FreshResult result = record.assign(std::move(document), recordPlacement);
+		    if (!result) return result;
 		    if (type == FreshModelType::Stream) {
-			    currentModel->streamEntries.emplace_back(std::move(document));
+			    currentModel->streamEntries.push_back(std::move(record));
 		    } else {
-			    const char *id = document["_id"] | "";
-			    currentModel->docs[id] = std::move(document);
+			    const char *id = (*record)["_id"] | "";
+			    currentModel->docs[id] = std::move(record);
 		    }
 		    return FreshResult::success();
 	    },

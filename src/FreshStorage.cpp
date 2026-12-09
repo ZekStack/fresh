@@ -983,7 +983,10 @@ FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state,
 				state->degraded = true;
 				return cloneResult;
 			}
-			loadedStreamEntries.emplace_back(std::move(copy));
+			FreshDocument record;
+			cloneResult = record.assign(std::move(copy), _config.memory.allocation);
+			if (!cloneResult) return cloneResult;
+			loadedStreamEntries.push_back(std::move(record));
 		}
 	} else {
 		for (JsonVariantConst entry : snapshotSlot.payload["docs"].as<JsonArrayConst>()) {
@@ -998,7 +1001,10 @@ FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state,
 				state->degraded = true;
 				return FreshResult::failure(FreshStatus::CorruptData, "snapshot contains invalid document id");
 			}
-			loadedDocs[id] = std::move(copy);
+			FreshDocument record;
+			cloneResult = record.assign(std::move(copy), _config.memory.allocation);
+			if (!cloneResult) return cloneResult;
+			loadedDocs.emplace(id, std::move(record));
 		}
 	}
 
@@ -1161,12 +1167,14 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state, 
 			    recordDoc["doc"].as<JsonVariantConst>(),
 			    "journal document"
 			);
+			if (cloneResult) {
+				cloneResult = record.doc.assign(std::move(document), _config.memory.allocation);
+			}
 			if (!cloneResult) {
 				state->degraded = true;
 				file.close();
 				return cloneResult;
 			}
-			record.doc = std::move(document);
 		}
 		FreshResult applyResult = applyRecord(state, record);
 		if (!applyResult) {
@@ -1207,7 +1215,10 @@ FreshResult Fresh::loadModel(
 
 	FreshLoadStatus status = FreshLoadStatus::LoadedOk;
 	const char *message = "model loaded";
-	if (snapshotFailed && journalFailed) {
+	if (snapshotResult.status == FreshStatus::OutOfMemory) {
+		status = FreshLoadStatus::FailedToLoad;
+		message = "out of memory loading snapshot";
+	} else if (snapshotFailed && journalFailed) {
 		status = FreshLoadStatus::FailedToLoad;
 		message = "failed to load snapshot and journal";
 	} else if (snapshotFailed && journalMessage == "journal not found") {
