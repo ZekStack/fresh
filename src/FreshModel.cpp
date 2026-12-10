@@ -482,6 +482,7 @@ FreshResult FreshModel::updateById(
     if (!result) return result;
     result = FreshMergePatch(candidate, ownedPatch);
     if (!result) return result;
+    ownedPatch.clear();
     result = FreshJsonSet(candidate["_id"], id, candidate, "document id");
     if (!result) return result;
     result = FreshJsonSet(candidate["updatedAt"], updateTime, candidate, "updatedAt");
@@ -631,7 +632,7 @@ FreshResult FreshModel::update(
 	for (const FreshDocumentSnapshot &entry : snapshot) {
 		if (!predicate(*entry.doc)) continue;
 
-		// Copy once for the whole batch and keep no-op updates allocation-free.
+		// Copy once for the whole batch and only when a record matches.
 		if (!ownedPatch.is<JsonObjectConst>()) {
 			FreshResult copied = FreshCloneJson(ownedPatch, patch.as<JsonVariantConst>(), "update patch");
 			if (!copied) return copied;
@@ -678,6 +679,7 @@ FreshResult FreshModel::update(
 		if (!result) return result;
 		candidates.push_back(std::move(candidate));
 	}
+	ownedPatch.clear();
 
 	JsonDocument resultDoc(&FreshJsonAllocator());
 	if (!candidates.empty() && returnMode != FreshReturn::None) {
