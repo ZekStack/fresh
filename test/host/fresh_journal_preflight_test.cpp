@@ -136,6 +136,108 @@ void testMutations(const std::string &path) {
     ok(restored.deinit(FreshDeinitOptions{.sync = false}), "deinit restored");
 }
 
+void testUpdatePatchStringOwnership(const std::string &path) {
+    Fresh db;
+    const auto cfg = testConfig();
+    ok(db.init("/patch-strings", cfg, std::make_unique<HostStorage>(path)), "init patch strings");
+    auto items = db.createModel("Items");
+    ok(items, "create Items");
+    for (const char *id : {"direct", "batch-one", "batch-two"}) {
+        JsonDocument doc;
+        doc["_id"] = id;
+        ok(items.model.create(doc), "create patch target");
+    }
+
+    struct Text {
+        char label[32] = "original label";
+        char tag[32] = "original tag";
+        char key[32] = "original key";
+    };
+    const auto patchWith = [](JsonDocument &patch, const Text &text) {
+        patch["label"] = text.label;
+        JsonObject nested = patch["nested"].to<JsonObject>();
+        nested[ArduinoJson::JsonString(text.key, true)].to<JsonArray>().add(text.tag);
+    };
+    const auto verify = [](FreshModel model) {
+        for (const char *id : {"direct", "batch-one", "batch-two"}) {
+            const FreshResult found = model.findById(id);
+            ok(found, "read patched record");
+            check(found.doc["label"] == "original label", "patch retained borrowed scalar");
+            check(found.doc["nested"]["original key"][0] == "original tag",
+                  "patch retained borrowed nested key or value");
+        }
+    };
+
+    {
+        Text directText;
+        JsonDocument directPatch;
+        patchWith(directPatch, directText);
+        ok(items.model.updateById("direct", directPatch), "patch by ID");
+
+        Text batchText;
+        JsonDocument batchPatch;
+        patchWith(batchPatch, batchText);
+        const auto batch = items.model.update([](const JsonDocument &record) {
+            return record["_id"] != "direct";
+        }, batchPatch);
+        ok(batch, "patch by predicate");
+        check(batch.affectedCount == 2, "wrong batch update count");
+
+        for (Text *text : {&directText, &batchText}) {
+            std::strcpy(text->label, "reused label");
+            std::strcpy(text->tag, "reused tag");
+            std::strcpy(text->key, "reused key");
+        }
+        verify(items.model);
+    }
+
+    ok(db.flush(), "persist detached patches");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close patch strings");
+    ok(db.init("/patch-strings", cfg, std::make_unique<HostStorage>(path)), "reopen patch strings");
+    verify(db.model("Items"));
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close patched records");
+}
+
+void testOverflowedUpdatePatch(const std::string &path) {
+    Fresh db;
+    const auto cfg = testConfig();
+    ok(db.init("/overflowed-patch", cfg, std::make_unique<HostStorage>(path)), "init overflow test");
+    auto items = db.createModel("Items");
+    ok(items, "create Items");
+    JsonDocument original;
+    original["_id"] = "device";
+    JsonArray originalIds = original["identities"].to<JsonArray>();
+    originalIds.add("first");
+    originalIds.add("second");
+    ok(items.model.create(original), "create device");
+
+    JsonDocument patch(&FreshJsonAllocator());
+    JsonArray identities = patch["identities"].to<JsonArray>();
+    check(identities.add("first"), "add first identity");
+    FreshTestConfigureAllocationFailure(1, FreshAllocationCategory::JsonDocument);
+    const bool added = identities.add(std::string("second"));
+    FreshTestResetAllocationFailure();
+    check(!added && patch.overflowed(), "patch construction should have failed");
+
+    const auto direct = items.model.updateById("device", patch);
+    const auto batch = items.model.update([](const JsonDocument &) { return true; }, patch);
+    check(!direct && direct.status == FreshStatus::OutOfMemory, "direct update accepted partial patch");
+    check(!batch && batch.status == FreshStatus::OutOfMemory, "batch update accepted partial patch");
+    const auto verify = [](FreshModel model) {
+        const auto device = model.findById("device");
+        ok(device, "read device");
+        const auto ids = device.doc["identities"].as<JsonArrayConst>();
+        check(ids.size() == 2 && ids[0] == "first" && ids[1] == "second",
+              "partial patch replaced stored identities");
+    };
+    verify(items.model);
+    ok(db.flush(), "flush device");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close overflow test");
+    ok(db.init("/overflowed-patch", cfg, std::make_unique<HostStorage>(path)), "reopen device");
+    verify(db.model("Items"));
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close reopened device");
+}
+
 void testOversizeAtomicity(const std::string &path) {
     Fresh db;
     FreshConfig cfg = testConfig();
@@ -667,6 +769,8 @@ int main(int argc, char **argv) {
         testSharedRecordLifetime();
         testRecordAllocationFailure((root / "record-memory").string());
         testMutations((root / "mutations").string());
+        testUpdatePatchStringOwnership((root / "patch-strings").string());
+        testOverflowedUpdatePatch((root / "overflowed-patch").string());
         testOversizeAtomicity((root / "limits").string());
         testBackgroundSync((root / "background").string());
         testBackgroundJournalPages((root / "journal-pages").string());

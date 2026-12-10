@@ -435,6 +435,8 @@ FreshResult FreshModel::updateById(
     if (id.empty()) {
         return FreshResult::failure(FreshStatus::InvalidArgument, "id is required");
     }
+    const FreshResult validPatch = FreshValidateJsonDocument(patch, "update patch");
+    if (!validPatch) return validPatch;
     if (!patch.is<JsonObjectConst>()) {
         return FreshResult::failure(FreshStatus::InvalidArgument, "patch must be an object");
     }
@@ -475,8 +477,14 @@ FreshResult FreshModel::updateById(
         validator = _state->validator;
     }
 
-    FreshResult result = FreshMergePatch(candidate, patch);
+    // A JSON variant copy preserves linked strings. Detach from the caller
+    // before retaining the merged document in the live model and journal.
+    JsonDocument ownedPatch(&FreshJsonAllocator());
+    FreshResult result = FreshCloneJson(ownedPatch, patch.as<JsonVariantConst>(), "update patch");
     if (!result) return result;
+    result = FreshMergePatch(candidate, ownedPatch);
+    if (!result) return result;
+    ownedPatch.clear();
     result = FreshJsonSet(candidate["_id"], id, candidate, "document id");
     if (!result) return result;
     result = FreshJsonSet(candidate["updatedAt"], updateTime, candidate, "updatedAt");
@@ -592,6 +600,8 @@ FreshResult FreshModel::update(
 	if (!predicate) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "predicate is required");
 	}
+	const FreshResult validPatch = FreshValidateJsonDocument(patch, "update patch");
+	if (!validPatch) return validPatch;
 	if (!patch.is<JsonObjectConst>()) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "patch must be an object");
 	}
@@ -622,8 +632,15 @@ FreshResult FreshModel::update(
 		FreshPendingRecord record;
 	};
 	std::vector<FreshUpdateCandidate> candidates;
+	JsonDocument ownedPatch(&FreshJsonAllocator());
 	for (const FreshDocumentSnapshot &entry : snapshot) {
 		if (!predicate(*entry.doc)) continue;
+
+		// Copy once for the whole batch and only when a record matches.
+		if (!ownedPatch.is<JsonObjectConst>()) {
+			FreshResult copied = FreshCloneJson(ownedPatch, patch.as<JsonVariantConst>(), "update patch");
+			if (!copied) return copied;
+		}
 
 		FreshUpdateCandidate candidate;
 		candidate.id = entry.id;
@@ -634,7 +651,7 @@ FreshResult FreshModel::update(
 		    "existing document"
 		);
 		if (!result) return result;
-		result = FreshMergePatch(replacement, patch);
+		result = FreshMergePatch(replacement, ownedPatch);
 		if (!result) return result;
 		result = FreshJsonSet(replacement["updatedAt"], updateTime, replacement, "updatedAt");
 		if (!result) return result;
@@ -666,6 +683,7 @@ FreshResult FreshModel::update(
 		if (!result) return result;
 		candidates.push_back(std::move(candidate));
 	}
+	ownedPatch.clear();
 
 	JsonDocument resultDoc(&FreshJsonAllocator());
 	if (!candidates.empty() && returnMode != FreshReturn::None) {
