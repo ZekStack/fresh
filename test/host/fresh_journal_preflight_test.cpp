@@ -198,6 +198,46 @@ void testUpdatePatchStringOwnership(const std::string &path) {
     ok(db.deinit(FreshDeinitOptions{.sync = false}), "close patched records");
 }
 
+void testOverflowedUpdatePatch(const std::string &path) {
+    Fresh db;
+    const auto cfg = testConfig();
+    ok(db.init("/overflowed-patch", cfg, std::make_unique<HostStorage>(path)), "init overflow test");
+    auto items = db.createModel("Items");
+    ok(items, "create Items");
+    JsonDocument original;
+    original["_id"] = "device";
+    JsonArray originalIds = original["identities"].to<JsonArray>();
+    originalIds.add("first");
+    originalIds.add("second");
+    ok(items.model.create(original), "create device");
+
+    JsonDocument patch(&FreshJsonAllocator());
+    JsonArray identities = patch["identities"].to<JsonArray>();
+    check(identities.add("first"), "add first identity");
+    FreshTestConfigureAllocationFailure(1, FreshAllocationCategory::JsonDocument);
+    const bool added = identities.add(std::string("second"));
+    FreshTestResetAllocationFailure();
+    check(!added && patch.overflowed(), "patch construction should have failed");
+
+    const auto direct = items.model.updateById("device", patch);
+    const auto batch = items.model.update([](const JsonDocument &) { return true; }, patch);
+    check(!direct && direct.status == FreshStatus::OutOfMemory, "direct update accepted partial patch");
+    check(!batch && batch.status == FreshStatus::OutOfMemory, "batch update accepted partial patch");
+    const auto verify = [](FreshModel model) {
+        const auto device = model.findById("device");
+        ok(device, "read device");
+        const auto ids = device.doc["identities"].as<JsonArrayConst>();
+        check(ids.size() == 2 && ids[0] == "first" && ids[1] == "second",
+              "partial patch replaced stored identities");
+    };
+    verify(items.model);
+    ok(db.flush(), "flush device");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close overflow test");
+    ok(db.init("/overflowed-patch", cfg, std::make_unique<HostStorage>(path)), "reopen device");
+    verify(db.model("Items"));
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close reopened device");
+}
+
 void testOversizeAtomicity(const std::string &path) {
     Fresh db;
     FreshConfig cfg = testConfig();
@@ -730,6 +770,7 @@ int main(int argc, char **argv) {
         testRecordAllocationFailure((root / "record-memory").string());
         testMutations((root / "mutations").string());
         testUpdatePatchStringOwnership((root / "patch-strings").string());
+        testOverflowedUpdatePatch((root / "overflowed-patch").string());
         testOversizeAtomicity((root / "limits").string());
         testBackgroundSync((root / "background").string());
         testBackgroundJournalPages((root / "journal-pages").string());

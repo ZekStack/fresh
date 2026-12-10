@@ -435,6 +435,8 @@ FreshResult FreshModel::updateById(
     if (id.empty()) {
         return FreshResult::failure(FreshStatus::InvalidArgument, "id is required");
     }
+    const FreshResult validPatch = FreshValidateJsonDocument(patch, "update patch");
+    if (!validPatch) return validPatch;
     if (!patch.is<JsonObjectConst>()) {
         return FreshResult::failure(FreshStatus::InvalidArgument, "patch must be an object");
     }
@@ -598,6 +600,8 @@ FreshResult FreshModel::update(
 	if (!predicate) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "predicate is required");
 	}
+	const FreshResult validPatch = FreshValidateJsonDocument(patch, "update patch");
+	if (!validPatch) return validPatch;
 	if (!patch.is<JsonObjectConst>()) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "patch must be an object");
 	}
