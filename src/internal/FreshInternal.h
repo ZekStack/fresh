@@ -359,6 +359,7 @@ inline FreshResult FreshCopyJson(
 ) {
 	return FreshCopyJson(target, source, label, Strata::Placement::PreferExternal);
 }
+// The caller must detach patch strings before merging into a retained document.
 FreshResult FreshMergePatch(JsonDocument &target, const JsonDocument &patch);
 FreshResult FreshValidateJsonDocument(const JsonDocument &document, const char *label);
 FreshResult FreshNextRevision(uint64_t current, uint64_t &next, const char *label);

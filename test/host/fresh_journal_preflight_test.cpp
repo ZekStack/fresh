@@ -136,6 +136,68 @@ void testMutations(const std::string &path) {
     ok(restored.deinit(FreshDeinitOptions{.sync = false}), "deinit restored");
 }
 
+void testUpdatePatchStringOwnership(const std::string &path) {
+    Fresh db;
+    const auto cfg = testConfig();
+    ok(db.init("/patch-strings", cfg, std::make_unique<HostStorage>(path)), "init patch strings");
+    auto items = db.createModel("Items");
+    ok(items, "create Items");
+    for (const char *id : {"direct", "batch-one", "batch-two"}) {
+        JsonDocument doc;
+        doc["_id"] = id;
+        ok(items.model.create(doc), "create patch target");
+    }
+
+    struct Text {
+        char label[32] = "original label";
+        char tag[32] = "original tag";
+        char key[32] = "original key";
+    };
+    const auto patchWith = [](JsonDocument &patch, const Text &text) {
+        patch["label"] = text.label;
+        JsonObject nested = patch["nested"].to<JsonObject>();
+        nested[ArduinoJson::JsonString(text.key, true)].to<JsonArray>().add(text.tag);
+    };
+    const auto verify = [](FreshModel model) {
+        for (const char *id : {"direct", "batch-one", "batch-two"}) {
+            const FreshResult found = model.findById(id);
+            ok(found, "read patched record");
+            check(found.doc["label"] == "original label", "patch retained borrowed scalar");
+            check(found.doc["nested"]["original key"][0] == "original tag",
+                  "patch retained borrowed nested key or value");
+        }
+    };
+
+    {
+        Text directText;
+        JsonDocument directPatch;
+        patchWith(directPatch, directText);
+        ok(items.model.updateById("direct", directPatch), "patch by ID");
+
+        Text batchText;
+        JsonDocument batchPatch;
+        patchWith(batchPatch, batchText);
+        const auto batch = items.model.update([](const JsonDocument &record) {
+            return record["_id"] != "direct";
+        }, batchPatch);
+        ok(batch, "patch by predicate");
+        check(batch.affectedCount == 2, "wrong batch update count");
+
+        for (Text *text : {&directText, &batchText}) {
+            std::strcpy(text->label, "reused label");
+            std::strcpy(text->tag, "reused tag");
+            std::strcpy(text->key, "reused key");
+        }
+        verify(items.model);
+    }
+
+    ok(db.flush(), "persist detached patches");
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close patch strings");
+    ok(db.init("/patch-strings", cfg, std::make_unique<HostStorage>(path)), "reopen patch strings");
+    verify(db.model("Items"));
+    ok(db.deinit(FreshDeinitOptions{.sync = false}), "close patched records");
+}
+
 void testOversizeAtomicity(const std::string &path) {
     Fresh db;
     FreshConfig cfg = testConfig();
@@ -667,6 +729,7 @@ int main(int argc, char **argv) {
         testSharedRecordLifetime();
         testRecordAllocationFailure((root / "record-memory").string());
         testMutations((root / "mutations").string());
+        testUpdatePatchStringOwnership((root / "patch-strings").string());
         testOversizeAtomicity((root / "limits").string());
         testBackgroundSync((root / "background").string());
         testBackgroundJournalPages((root / "journal-pages").string());
