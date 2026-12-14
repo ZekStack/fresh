@@ -43,9 +43,27 @@ when a model loads in a degraded state. Quarantine is reevaluated on each open.
 Full backups and selections containing a quarantined model fail. To save the
 available data, pass an explicit, **nonempty** list of healthy model names to
 `estimateBackup()` and `startBackup()`. Label that archive as partial. An empty
-selection requests a full backup. Both `backupImport()` and `restoreBackup()`
-refuse to run while any model is quarantined, including in replace-selected
-mode. Whole-volume `format()` remains destructive.
+selection requests a full backup. In-memory import and full replacement
+remain blocked while any model is quarantined.
+
+A durable `ReplaceSelected` restore can preserve isolated models. Explicitly
+list **every** quarantined name in `protectedModels` after checking that its
+owner can stay offline. For example, to keep one unavailable log stream
+while restoring configuration from an archive that excludes the stream,
+use the following options.
+
+```cpp
+FreshRestoreOptions options;
+options.mode = FreshRestoreMode::ReplaceSelected;
+options.protectedModels = {"RecentLog"};
+FreshResult result = db.restoreBackup(input, options);
+```
+
+Fresh rejects the restore if a quarantined name is missing from the list
+or the archive contains any protected name. A successful restore keeps the
+quarantined registry entries, storage IDs and files intact. Those models
+remain unavailable until they can load successfully on a future open.
+Whole-volume `format()` remains destructive.
 
 ## Inspect and export files offline
 

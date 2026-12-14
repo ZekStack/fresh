@@ -1,4 +1,6 @@
 #include <Fresh.h>
+#include <FreshRestoreTesting.h>
+#include <map>
 #include <internal/FreshInternal.h>
 #include <internal/FreshMemory.h>
 #include <internal/FreshPersistenceTesting.h>
@@ -783,6 +785,7 @@ int main(int argc, char **argv) {
         testJournalPageSync((root / "page-sync").string());
         testFailedInitDiagnostics((root / "diagnostics").string());
         testQuarantineCases((root / "quarantine").string());
+        testProtectedQuarantineRestore((root / "log-restore").string());
         testJournalCrashCases((root / "journal-crash").string());
         testSegmentCrashCases((root / "segments").string());
         std::cout << "Fresh journal preflight host regression: PASS\n";

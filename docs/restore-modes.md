@@ -42,7 +42,7 @@ Unprotected destination models absent from the archive are removed from the comm
 
 ## Protected models
 
-Every name in `FreshRestoreOptions::protectedModels` must identify an existing active model.
+Every name in `FreshRestoreOptions::protectedModels` must identify an existing registry entry.
 
 Protected models:
 
@@ -51,6 +51,11 @@ Protected models:
 - cause the whole restore to fail if the archive contains the same model name.
 
 Fresh rejects invalid, duplicate, or missing protected names before parsing the archive. Models are never silently skipped.
+
+If models are quarantined, only durable `restoreBackup()` with `ReplaceSelected`
+and all quarantined names explicitly protected can proceed. Quarantined
+models retain their original storage IDs and files, and stay unavailable.
+Use [the recovery guide](recovery.md) to decide which models can stay isolated.
 
 ## In-memory import
 
