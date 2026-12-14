@@ -1,5 +1,24 @@
 #pragma once
 
+inline std::vector<uint8_t> captureSelectedBackup(Fresh &db, const FreshBackupOptions &selected) {
+    FreshBackupEstimate estimate;
+    ok(db.estimateBackup(selected, estimate), "estimate healthy backup");
+    ok(db.startBackup(selected), "start healthy backup");
+    std::vector<uint8_t> bytes(estimate.totalBytes);
+    size_t count = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
+        count += db.readBackup(bytes.data() + count, bytes.size() - count, 50);
+        auto state = db.backupStatus().state;
+        if (count == bytes.size() && state == FreshBackupState::Finished) break;
+        check(state != FreshBackupState::Error, "selective backup failed");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    check(count == bytes.size() && db.backupStatus().state == FreshBackupState::Finished,
+          "incomplete selective backup");
+    return bytes;
+}
+
 inline void testQuarantineCases(const std::string &path) {
     namespace fs = std::filesystem;
     Fresh db;
@@ -118,21 +137,9 @@ inline void testQuarantineCases(const std::string &path) {
     check(!db.estimateBackup({}, estimate) && !db.startBackup() &&
           !db.estimateBackup(affected, estimate) && !db.startBackup(affected), "unsafe backup allowed");
     FreshBackupOptions selected{{"Healthy"}};
-    ok(db.estimateBackup(selected, estimate), "estimate healthy backup");
+    ok(db.estimateBackup(selected, estimate), "estimate selective backup");
     check(estimate.modelCount == 1 && estimate.recordCount == 2, "wrong selective backup estimate");
-    ok(db.startBackup(selected), "start healthy backup");
-    std::vector<uint8_t> bytes(estimate.totalBytes);
-    size_t count = 0;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (std::chrono::steady_clock::now() < deadline) {
-        count += db.readBackup(bytes.data() + count, bytes.size() - count, 50);
-        auto state = db.backupStatus().state;
-        if (count == bytes.size() && state == FreshBackupState::Finished) break;
-        check(state != FreshBackupState::Error, "selective backup failed");
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    check(count == bytes.size() && db.backupStatus().state == FreshBackupState::Finished,
-          "incomplete selective backup");
+    const auto bytes = captureSelectedBackup(db, selected);
     FreshBackupMetadata metadata;
     ok(db.inspectBackup(bytes.data(), bytes.size(), metadata), "inspect healthy backup");
     check(metadata.models.size() == 1 && metadata.models.front().name == "Healthy" &&
@@ -153,4 +160,127 @@ inline void testQuarantineCases(const std::string &path) {
     check(!db.createModel("Lost") && db.model("Added") && db.model("Healthy").findById("after"),
           "manifest lost quarantine or healthy changes");
     ok(db.deinit({.sync = false}), "close quarantine test");
+}
+
+inline void testProtectedQuarantineRestore(const std::string &path) {
+    namespace fs = std::filesystem;
+    Fresh db;
+    auto config = testConfig();
+    config.recoveryPolicy = FreshRecoveryPolicy::QuarantineFailedModels;
+    const auto open = [&] { ok(db.init("/db", config, std::make_unique<HostStorage>(path)), "open log fixture"); };
+    constexpr auto logName = "LogRecentV1_0";
+    open();
+    auto log = db.createModel(logName, FreshModelType::Stream);
+    auto zones = db.createModel("Zones");
+    ok(log, "create log");
+    ok(zones, "create zones");
+    createRecord(zones.model, "archived");
+    ok(db.forceSync(), "persist log baseline");
+    JsonDocument message;
+    message["event"] = "preserve this journal";
+    ok(log.model.append(message), "append log");
+    ok(db.flush(), "persist log journal");
+    const auto selected = captureSelectedBackup(db, FreshBackupOptions{{"Zones"}});
+    const auto collision = captureSelectedBackup(db, FreshBackupOptions{{"Zones", logName}});
+    createRecord(zones.model, "local");
+    ok(db.flush(), "persist later change");
+    ok(db.deinit({.sync = false}), "close log fixture");
+    open();
+    std::string logId;
+    const auto baseline = db.diagnostics();
+    for (const auto &load : baseline.modelLoads) {
+        if (load.modelName == logName) logId = load.storageId;
+    }
+    check(!logId.empty(), "missing log storage ID");
+    ok(db.deinit({.sync = false}), "close before removing log snapshots");
+    const auto dir = fs::path(path) / "db" / "models" / logId;
+    fs::remove(dir / "snapshot.a.msgpack");
+    fs::remove(dir / "snapshot.b.msgpack");
+    const auto files = [&] {
+        std::map<std::string, std::string> result;
+        for (const auto &entry : fs::directory_iterator(dir)) {
+            std::ifstream input(entry.path(), std::ios::binary);
+            check(input.good(), "log artifact unreadable");
+            result.emplace(entry.path().filename().string(), std::string(std::istreambuf_iterator<char>(input), {}));
+        }
+        return result;
+    };
+    const auto original = files();
+    check(original.count(FreshJournalFile) && !original.at(FreshJournalFile).empty(), "missing test journal");
+    const auto verify = [&] {
+        check(files() == original && !db.model(logName), "log files changed or log became writable");
+        const auto diagnostics = db.diagnostics();
+        for (const auto &load : diagnostics.modelLoads) {
+            if (load.modelName == logName && load.storageId == logId &&
+                load.modelType == FreshModelType::Stream && load.status == FreshLoadStatus::Quarantined &&
+                load.message == "snapshot not found") return;
+        }
+        throw std::runtime_error("quarantined log lost its registry entry");
+    };
+    open();
+    verify();
+    FreshRestoreOptions options;
+    auto restore = [&] { return db.restoreBackup(selected.data(), selected.size(), options); };
+    check(restore().status == FreshStatus::CorruptData, "unnamed quarantine allowed");
+    options.protectedModels = {logName};
+    options.mode = FreshRestoreMode::ReplaceAll;
+    check(restore().status == FreshStatus::CorruptData, "full restore allowed");
+    options.mode = FreshRestoreMode::ReplaceSelected;
+    check(db.backupImport(selected.data(), selected.size(), options).status == FreshStatus::CorruptData,
+          "RAM import allowed");
+    check(db.restoreBackup(collision.data(), collision.size(), options).status == FreshStatus::InvalidArgument,
+          "archive replaced a protected log");
+    FreshTestConfigureRestoreFailure(FreshRestoreTestFailurePoint::BeforeManifestCommit);
+    check(restore().status == FreshStatus::FileSystemError, "expected precommit failure");
+    ok(db.deinit({.sync = false}), "close before retry");
+    open();
+    verify();
+    ok(db.model("Zones").findById("local"), "failed restore changed existing data");
+    ok(restore(), "selective restore with protected quarantine");
+    verify();
+    ok(db.deinit({.sync = false}), "close after restore");
+    open();
+    verify();
+    ok(db.model("Zones").findById("archived"), "archive data missing after reopen");
+    check(db.model("Zones").findById("local").status == FreshStatus::DocumentNotFound,
+          "restore kept superseded local data");
+
+    // A second missing snapshot must also be protected. Simulate a reset
+    // after publishing the manifest but before switching the RAM registry.
+    constexpr auto faultName = "LogFaultV1_1";
+    ok(db.createModel(faultName, FreshModelType::Stream), "create fault log");
+    auto currentZones = db.model("Zones");
+    createRecord(currentZones, "later");
+    ok(db.forceSync(), "persist second fixture");
+    ok(db.deinit({.sync = false}), "close second fixture");
+    open();
+    std::string faultId;
+    const auto second = db.diagnostics();
+    for (const auto &load : second.modelLoads) {
+        if (load.modelName == faultName) faultId = load.storageId;
+    }
+    check(!faultId.empty(), "missing fault log storage ID");
+    ok(db.deinit({.sync = false}), "close before removing fault snapshots");
+    const auto faultDir = fs::path(path) / "db" / "models" / faultId;
+    fs::remove(faultDir / "snapshot.a.msgpack");
+    fs::remove(faultDir / "snapshot.b.msgpack");
+    open();
+    check(restore().status == FreshStatus::CorruptData, "partial quarantine protection allowed");
+    options.protectedModels.push_back(faultName);
+    FreshTestConfigureRestoreFailure(FreshRestoreTestFailurePoint::AfterManifestCommit);
+    check(restore().status == FreshStatus::FileSystemError, "expected postcommit reset");
+    ok(db.deinit({.sync = false}), "simulate postcommit reset");
+    open();
+    verify();
+    const auto reopened = db.diagnostics();
+    bool faultPreserved = false;
+    for (const auto &load : reopened.modelLoads) {
+        if (load.modelName == faultName && load.storageId == faultId &&
+            load.status == FreshLoadStatus::Quarantined) faultPreserved = true;
+    }
+    check(faultPreserved && !db.model(faultName), "lost a quarantine after postcommit reset");
+    ok(db.model("Zones").findById("archived"), "postcommit reset lost archived data");
+    check(db.model("Zones").findById("later").status == FreshStatus::DocumentNotFound,
+          "postcommit reset lost committed restore");
+    ok(db.deinit({.sync = false}), "close after verification");
 }

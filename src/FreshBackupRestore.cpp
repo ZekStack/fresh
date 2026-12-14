@@ -400,6 +400,21 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 	if (!FreshRestoreModeKnown(options.mode)) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "invalid restore mode");
 	}
+	// A quarantined entry has no trustworthy baseline. Only an explicitly
+	// protected name can be carried through a selective restore unchanged.
+	// The archive visitor rejects every collision with this same set.
+	std::set<std::string> protectedNames;
+	for (const std::string &name : options.protectedModels) {
+		if (!FreshIsValidName(name.c_str())) {
+			return FreshResult::failure(FreshStatus::InvalidArgument, "invalid protected model name");
+		}
+		if (!protectedNames.insert(name).second) {
+			return FreshResult::failure(FreshStatus::InvalidArgument, "duplicate protected model name");
+		}
+	}
+	const auto canPreserve = [&](const std::string &name) {
+		return options.mode == FreshRestoreMode::ReplaceSelected && protectedNames.count(name) != 0;
+	};
 	{
 		FreshLock lock(*_mutex);
 		if (!lock) return FreshResult::failure(FreshStatus::InternalError, "failed to lock database");
@@ -409,8 +424,10 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 		if (_stopping || _lifecycle != Lifecycle::Running) {
 			return FreshResult::failure(FreshStatus::Busy, "database is stopping");
 		}
-		if (hasQuarantinedModelsLocked()) {
-			return FreshResult::failure(FreshStatus::CorruptData, "cannot restore with quarantined models");
+		for (const auto &entry : _models) {
+			if (entry.second->quarantined && !canPreserve(entry.first)) {
+				return FreshResult::failure(FreshStatus::CorruptData, "cannot restore with quarantined models");
+			}
 		}
 	}
 	FreshStorageScope storageScope(_storage.get());
@@ -431,7 +448,6 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 	size_t maxSnapshotBytes = 0;
 	std::map<std::string, std::shared_ptr<FreshModel::State>> oldModels;
 	std::map<std::string, uint64_t> oldRevisions;
-	std::set<std::string> protectedNames;
 	{
 		FreshLock lock(*_mutex);
 		if (!lock) return FreshResult::failure(FreshStatus::InternalError, "failed to lock database");
@@ -448,14 +464,11 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 			    !state->pending.empty() || state->snapshotRequired) {
 				return FreshResult::failure(FreshStatus::Busy, "database changed during restore preflight");
 			}
+			if (state->quarantined && !canPreserve(entry.first)) {
+				return FreshResult::failure(FreshStatus::CorruptData, "cannot restore with quarantined models");
+			}
 		}
-		for (const std::string &name : options.protectedModels) {
-			if (!FreshIsValidName(name.c_str())) {
-				return FreshResult::failure(FreshStatus::InvalidArgument, "invalid protected model name");
-			}
-			if (!protectedNames.insert(name).second) {
-				return FreshResult::failure(FreshStatus::InvalidArgument, "duplicate protected model name");
-			}
+		for (const std::string &name : protectedNames) {
 			auto found = _models.find(name);
 			if (found == _models.end() || !found->second || found->second->dropped) {
 				return FreshResult::failure(FreshStatus::ModelNotFound, "protected model not found");
