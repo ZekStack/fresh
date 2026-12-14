@@ -1,14 +1,12 @@
 #pragma once
 
-#include "../FreshStorage.h"
+#include "FreshFlashStorage.h"
 
 #include <cstdint>
 #include <string>
 
 #if defined(ESP32)
 #include <esp_flash.h>
-#include <esp_partition.h>
-#include <wear_levelling.h>
 #endif
 
 // The ESP-IDF flash driver owns QE negotiation and command/address encoding.
@@ -49,19 +47,17 @@ struct FreshSPIFlashConfig {
 	size_t partitionOffset = 0;
 	// Zero uses the remainder of the detected flash chip after partitionOffset.
 	size_t partitionSize = 0;
+	FreshFileSystem fileSystem = FreshFileSystem::FatFS;
+	bool growOnMount = false;
 };
 
-class FreshSPIFlashStorage final : public FreshStorage {
+class FreshSPIFlashStorage final : public FreshFlashStorage {
   public:
 	explicit FreshSPIFlashStorage(
 	    const FreshSPIFlashConfig &config = FreshSPIFlashConfig()
 	);
 
 	const char *name() const override;
-	FreshStorageInfo info() const override;
-	int nativeError() const override {
-		return _nativeError;
-	}
 	uint32_t flashId() const {
 		return _flashId;
 	}
@@ -72,34 +68,22 @@ class FreshSPIFlashStorage final : public FreshStorage {
   private:
 	FreshResult mount() override;
 	FreshResult unmount() override;
-	bool supportsFormat() const override {
-		return true;
-	}
-	FreshResult formatBackend() override;
-	FreshResult readInfoBackend(FreshStorageInfo &result) const override;
-
 	FreshResult validateConfig() const;
 	FreshResult initializeManagedSPIBus();
 	FreshResult attachFlash();
 	FreshResult registerPartition();
 	FreshResult inspectPartitionBlank(bool &blank) const;
 	FreshResult mountFilesystem();
-	FreshResult releaseFilesystem();
 	FreshResult releasePartition();
 	FreshResult releaseFlash();
 	FreshResult releaseManagedSPIBus();
 	FreshResult cleanupMountFailure(const FreshResult &failure, int nativeError);
 
 	FreshSPIFlashConfig _config;
-	std::string _partitionLabel;
 #if defined(ESP32)
 	esp_flash_t *_flash = nullptr;
-	const esp_partition_t *_partition = nullptr;
-	wl_handle_t _wlHandle = WL_INVALID_HANDLE;
 #endif
 	bool _spiBusInitialized = false;
-	bool _filesystemMounted = false;
 	uint32_t _flashId = 0;
 	uint32_t _flashSizeBytes = 0;
-	mutable int _nativeError = 0;
 };

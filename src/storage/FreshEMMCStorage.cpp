@@ -22,6 +22,10 @@ const char *FreshEMMCStorage::name() const {
 
 FreshResult FreshEMMCStorage::mount() {
 	if (isMounted()) return FreshResult::success("eMMC storage already mounted");
+	if (_config.fileSystem != FreshFileSystem::FatFS) {
+		setState(FreshStorageState::Error);
+		return FreshResult::failure(FreshStatus::UnsupportedOperation, "SD and eMMC require FatFS");
+	}
 	if (*mountPath() == '\0' || mountPath()[0] != '/') {
 		setState(FreshStorageState::Error);
 		return FreshResult::failure(FreshStatus::InvalidArgument, "eMMC mount path is invalid");

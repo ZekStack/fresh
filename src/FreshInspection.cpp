@@ -26,7 +26,7 @@ FreshModelListResult Fresh::listModels() const {
 	result.models.reserve(_models.size());
 	for (const auto &entry : _models) {
 		const std::shared_ptr<FreshModel::State> &state = entry.second;
-		if (state == nullptr || state->dropped) continue;
+		if (state == nullptr || state->dropped || state->quarantined) continue;
 
 		FreshModelInfo info;
 		info.name = state->name;

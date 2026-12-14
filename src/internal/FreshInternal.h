@@ -22,12 +22,12 @@
 #include <vector>
 
 constexpr uint32_t FreshJournalMagic = 0x4c4a5246; // FRJL
-constexpr uint16_t FreshJournalVersion = 3;
+constexpr uint16_t FreshJournalVersion = 4;
 constexpr size_t FreshJournalHeaderSize = 4 + 2 + 1 + 1 + 4 + 4;
 constexpr uint32_t FreshSlotMagic = 0x544c5346; // FSLT
-constexpr uint16_t FreshSlotVersion = 1;
-constexpr uint32_t FreshManifestVersion = 4;
-constexpr uint32_t FreshSnapshotVersion = 4;
+constexpr uint16_t FreshSlotVersion = 2;
+constexpr uint32_t FreshManifestVersion = 5;
+constexpr uint32_t FreshSnapshotVersion = 5;
 constexpr uint32_t FreshBackupVersion = 2;
 constexpr size_t FreshSlotHeaderSize = 4 + 2 + 8 + 4 + 4;
 constexpr size_t FreshMaxPersistedPayloadBytes = 1024 * 1024;
@@ -35,6 +35,26 @@ constexpr size_t FreshMaxBackupBufferBytes = 1024 * 1024;
 constexpr const char *FreshManifestFile = "manifest";
 constexpr const char *FreshSnapshotFile = "snapshot";
 constexpr const char *FreshJournalFile = "journal.log";
+
+// CRC-32/ISO-HDLC. Backup containers retain their existing wire checksums.
+inline uint32_t FreshCRC32(const uint8_t *data, size_t length, uint32_t previous = 0) {
+	uint32_t crc = ~previous;
+	while (length--) {
+		crc ^= *data++;
+		for (unsigned bit = 0; bit < 8; ++bit) {
+			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+		}
+	}
+	return ~crc;
+}
+
+// Bind the generation to the contents before trusting it for slot selection.
+inline uint32_t FreshSlotCRC(uint64_t generation, const uint8_t *data, size_t length) {
+	uint8_t header[12];
+	for (unsigned i = 0; i < 8; ++i) header[i] = static_cast<uint8_t>(generation >> (8 * i));
+	for (unsigned i = 0; i < 4; ++i) header[8+i] = static_cast<uint8_t>(length >> (8 * i));
+	return FreshCRC32(data, length, FreshCRC32(header, sizeof(header)));
+}
 
 enum class FreshJournalOp : uint8_t {
 	Create = 1,
@@ -207,6 +227,7 @@ struct FreshModel::State {
 	bool dirty = false;
 	bool dropped = false;
 	bool degraded = false;
+	bool quarantined = false;
 	bool snapshotRequired = false;
 	bool hasDurableBaseline = false;
 	FreshSyncRetry journalRetry;

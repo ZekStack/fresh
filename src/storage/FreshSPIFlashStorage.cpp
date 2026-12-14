@@ -6,28 +6,26 @@
 #include <driver/gpio.h>
 #include <esp_err.h>
 #include <esp_flash_spi_init.h>
-#include <esp_vfs_fat.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <spi_flash_mmap.h>
+#include <spi_flash_mmap.h> // SPI_FLASH_SEC_SIZE
 #endif
 
 #include <algorithm>
 #include <array>
-#include <climits>
 
 namespace {
 
 constexpr uint32_t FreshHzPerMHz = 1'000'000;
-constexpr size_t FreshPartitionLabelCapacity = 16;
-constexpr size_t FreshBlankProbeBytes = 4096;
+// Leave stack space for the driver's SPI transfer during database startup.
+constexpr size_t FreshBlankProbeBytes = 1024;
 constexpr size_t FreshBlankProbeYieldBytes = 64 * 1024;
 
+#if defined(ESP32)
 bool useQuadIO(const FreshSPIFlashConfig &config) {
     return config.readMode == FreshSPIFlashReadMode::QuadIO;
 }
 
-#if defined(ESP32)
 bool isValidInputPin(gpio_num_t pin) {
 	const int value = static_cast<int>(pin);
 	return value >= 0 && value < GPIO_PIN_COUNT && GPIO_IS_VALID_GPIO(value);
@@ -42,38 +40,20 @@ bool isValidOutputPin(gpio_num_t pin) {
 } // namespace
 
 FreshSPIFlashStorage::FreshSPIFlashStorage(const FreshSPIFlashConfig &config)
-    : FreshStorage(FreshStorageType::SPIFlash, config.mountPath, config.maxOpenFiles),
-      _config(config),
-      _partitionLabel(config.partitionLabel != nullptr ? config.partitionLabel : "") {
+    : FreshFlashStorage(
+          FreshStorageType::SPIFlash, config.mountPath, config.partitionLabel,
+          config.maxOpenFiles, config.fileSystem, config.allocationUnitSize
+      ),
+      _config(config) {
 }
 
 const char *FreshSPIFlashStorage::name() const {
-	return "SPI Flash";
+	return fileSystem() == FreshFileSystem::LittleFS ? "SPI Flash (LittleFS)" : "SPI Flash (FatFS)";
 }
 
 FreshResult FreshSPIFlashStorage::validateConfig() const {
-	if (*mountPath() == '\0' || mountPath()[0] != '/') {
-		return FreshResult::failure(FreshStatus::InvalidArgument, "SPI flash mount path is invalid");
-	}
-	if (_partitionLabel.empty() || _partitionLabel.size() >= FreshPartitionLabelCapacity) {
-		return FreshResult::failure(
-		    FreshStatus::InvalidArgument,
-		    "SPI flash partition label must contain 1-15 characters"
-		);
-	}
-	if (_config.maxOpenFiles == 0 || _config.maxOpenFiles > static_cast<size_t>(INT_MAX)) {
-		return FreshResult::failure(
-		    FreshStatus::InvalidArgument,
-		    "SPI flash max open files is out of range"
-		);
-	}
-	if (_config.allocationUnitSize == 0 ||
-	    _config.allocationUnitSize > static_cast<size_t>(128 * 1024)) {
-		return FreshResult::failure(
-		    FreshStatus::InvalidArgument,
-		    "SPI flash allocation unit size is out of range"
-		);
-	}
+	FreshResult validated = validateFilesystem();
+	if (!validated) return validated;
 	if (_config.frequencyHz == 0 || _config.frequencyHz % FreshHzPerMHz != 0) {
 		return FreshResult::failure(
 		    FreshStatus::InvalidArgument,
@@ -275,14 +255,16 @@ FreshResult FreshSPIFlashStorage::registerPartition() {
 	    partitionSize,
 	    _partitionLabel.c_str(),
 	    ESP_PARTITION_TYPE_DATA,
-	    ESP_PARTITION_SUBTYPE_DATA_FAT,
+	    fileSystem() == FreshFileSystem::LittleFS
+	        ? ESP_PARTITION_SUBTYPE_DATA_LITTLEFS
+	        : ESP_PARTITION_SUBTYPE_DATA_FAT,
 	    &_partition
 	);
 	_nativeError = static_cast<int>(registered);
 	if (registered != ESP_OK || _partition == nullptr) {
 		_partition = nullptr;
 		return FreshResult::failure(
-		    FreshStatus::FileSystemError,
+		    registered == ESP_ERR_NO_MEM ? FreshStatus::OutOfMemory : FreshStatus::FileSystemError,
 		    "failed to register external SPI flash partition"
 		);
 	}
@@ -335,71 +317,12 @@ FreshResult FreshSPIFlashStorage::inspectPartitionBlank(bool &blank) const {
 }
 
 FreshResult FreshSPIFlashStorage::mountFilesystem() {
-#if !defined(ESP32)
-	return FreshResult::failure(FreshStatus::UnsupportedOperation, "SPI flash storage requires ESP32");
-#else
 	bool blank = false;
 	if (_config.formatIfBlank) {
 		FreshResult inspected = inspectPartitionBlank(blank);
 		if (!inspected) return inspected;
 	}
-
-	esp_vfs_fat_mount_config_t mountConfig = {};
-	mountConfig.format_if_mount_failed =
-	    _config.formatOnMountFailure || (_config.formatIfBlank && blank);
-	mountConfig.max_files = static_cast<int>(_config.maxOpenFiles);
-	mountConfig.allocation_unit_size = _config.allocationUnitSize;
-
-	_wlHandle = WL_INVALID_HANDLE;
-	const esp_err_t mounted = esp_vfs_fat_spiflash_mount_rw_wl(
-	    mountPath(),
-	    _partitionLabel.c_str(),
-	    &mountConfig,
-	    &_wlHandle
-	);
-	_nativeError = static_cast<int>(mounted);
-	if (mounted != ESP_OK) {
-		return FreshResult::failure(
-		    FreshStatus::StorageUnavailable,
-		    "failed to mount SPI flash FAT filesystem"
-		);
-	}
-	_filesystemMounted = true;
-	return FreshResult::success("SPI flash filesystem mounted");
-#endif
-}
-
-FreshResult FreshSPIFlashStorage::releaseFilesystem() {
-#if !defined(ESP32)
-	return FreshResult::success("SPI flash filesystem unavailable");
-#else
-	if (_filesystemMounted) {
-		const esp_err_t unmounted =
-		    esp_vfs_fat_spiflash_unmount_rw_wl(mountPath(), _wlHandle);
-		_nativeError = static_cast<int>(unmounted);
-		if (unmounted != ESP_OK) {
-			return FreshResult::failure(
-			    FreshStatus::FileSystemError,
-			    "failed to unmount SPI flash filesystem"
-			);
-		}
-		_filesystemMounted = false;
-		_wlHandle = WL_INVALID_HANDLE;
-		return FreshResult::success("SPI flash filesystem unmounted");
-	}
-	if (_wlHandle != WL_INVALID_HANDLE) {
-		const esp_err_t unmounted = wl_unmount(_wlHandle);
-		_nativeError = static_cast<int>(unmounted);
-		if (unmounted != ESP_OK) {
-			return FreshResult::failure(
-			    FreshStatus::FileSystemError,
-			    "failed to release SPI flash wear levelling"
-			);
-		}
-		_wlHandle = WL_INVALID_HANDLE;
-	}
-	return FreshResult::success("SPI flash filesystem not mounted");
-#endif
+	return mountPartition(_config.formatOnMountFailure || blank, _config.growOnMount);
 }
 
 FreshResult FreshSPIFlashStorage::releasePartition() {
@@ -549,39 +472,4 @@ FreshResult FreshSPIFlashStorage::unmount() {
 	setState(FreshStorageState::Uninitialized);
 	_nativeError = 0;
 	return FreshResult::success("SPI flash storage unmounted");
-}
-
-FreshStorageInfo FreshSPIFlashStorage::info() const {
-	FreshStorageInfo result;
-	(void)readInfoBackend(result);
-	return result;
-}
-
-FreshResult FreshSPIFlashStorage::readInfoBackend(FreshStorageInfo &result) const {
-	result = FreshStorageInfo();
-#if !defined(ESP32)
-	return FreshResult::failure(FreshStatus::UnsupportedOperation, "SPI flash storage requires ESP32");
-#else
-	if (!isMounted() || !_filesystemMounted) {
-		return FreshResult::failure(
-		    FreshStatus::StorageUnavailable,
-		    "SPI flash storage is not mounted"
-		);
-	}
-	uint64_t totalBytes = 0;
-	uint64_t freeBytes = 0;
-	const esp_err_t queried = esp_vfs_fat_info(mountPath(), &totalBytes, &freeBytes);
-	_nativeError = static_cast<int>(queried);
-	if (queried != ESP_OK) {
-		return FreshResult::failure(
-		    FreshStatus::FileSystemError,
-		    "failed to query SPI flash storage"
-		);
-	}
-	result.totalBytes = totalBytes;
-	result.freeBytes = freeBytes;
-	result.usedBytes =
-	    result.totalBytes > result.freeBytes ? result.totalBytes - result.freeBytes : 0;
-	return FreshResult::success("SPI flash storage information read");
-#endif
 }

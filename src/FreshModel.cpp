@@ -55,6 +55,9 @@ FreshResult FreshModel::validateLocked(
 	if (_owner->_stopping || _owner->_lifecycle != Fresh::Lifecycle::Running) {
 		return FreshResult::failure(FreshStatus::Busy, "database is stopping");
 	}
+	if (_state->quarantined) {
+		return FreshResult::failure(FreshStatus::CorruptData, "model is quarantined");
+	}
 	if (_state->dropped) {
 		return FreshResult::failure(FreshStatus::InvalidModel, "model was dropped");
 	}
@@ -1081,12 +1084,21 @@ FreshModelResult Fresh::createModel(const char *modelName) {
 	return createModel(modelName, type);
 }
 
+bool Fresh::hasQuarantinedModelsLocked() const {
+	for (const auto &entry : _models) {
+		if (entry.second->quarantined) return true;
+	}
+	return false;
+}
+
 FreshModel Fresh::model(const char *modelName) {
 	if (!FreshIsValidName(modelName)) return FreshModel();
 	FreshLock lock(*_mutex);
 	if (!lock || !_initialized || _stopping || _lifecycle != Lifecycle::Running) return FreshModel();
 	auto found = _models.find(modelName);
-	if (found == _models.end() || found->second->dropped) return FreshModel();
+	if (found == _models.end() || found->second->dropped || found->second->quarantined) {
+		return FreshModel();
+	}
 	return FreshModel(this, found->second);
 }
 
@@ -1118,6 +1130,9 @@ FreshModelResult Fresh::createModel(const char *modelName, FreshModelType type) 
 		FreshStorageScope storageScope(_storage.get());
 		auto existing = _models.find(modelName);
 		if (existing != _models.end()) {
+			if (existing->second->quarantined) {
+				return {.result = false, .status = FreshStatus::CorruptData, .message = "model is quarantined"};
+			}
 			if (existing->second->dropped) {
 				return {.result = false, .status = FreshStatus::InvalidModel, .message = "model was dropped"};
 			}
@@ -1198,6 +1213,9 @@ FreshResult Fresh::dropModel(const char *modelName) {
 		}
 		auto found = _models.find(modelName);
 		if (found == _models.end()) return FreshResult::failure(FreshStatus::ModelNotFound, "model not found");
+		if (found->second->quarantined) {
+			return FreshResult::failure(FreshStatus::CorruptData, "model is quarantined");
+		}
 		if (found->second->dropped) return FreshResult::failure(FreshStatus::InvalidModel, "model was dropped");
 
 		uint64_t nextStateRevision = 0;
@@ -1228,6 +1246,18 @@ FreshResult Fresh::dropModel(const char *modelName) {
 }
 
 FreshResult Fresh::dropModels(std::initializer_list<const char *> modelNames) {
+	// Reject a mixed request before deleting any healthy models.
+	{
+		FreshLock lock(*_mutex);
+		if (!lock) return FreshResult::failure(FreshStatus::InternalError, "failed to lock database");
+		for (const char *name : modelNames) {
+			if (!name) continue;
+			auto found = _models.find(name);
+			if (found != _models.end() && found->second->quarantined) {
+				return FreshResult::failure(FreshStatus::CorruptData, "model is quarantined");
+			}
+		}
+	}
 	size_t affected = 0;
 	for (const char *name : modelNames) {
 		FreshResult result = dropModel(name);
@@ -1246,6 +1276,9 @@ FreshResult Fresh::dropAllModels() {
 		if (_stopping || _lifecycle != Lifecycle::Running) {
 			return FreshResult::failure(FreshStatus::Busy, "database is stopping");
 		}
+		if (hasQuarantinedModelsLocked()) {
+			return FreshResult::failure(FreshStatus::CorruptData, "cannot drop quarantined models");
+		}
 		for (const auto &entry : _models) {
 			if (!entry.second->dropped) names.push_back(entry.first);
 		}
@@ -1263,7 +1296,6 @@ FreshResult Fresh::renameModel(const char *oldName, const char *newName) {
 	if (!FreshIsValidName(oldName) || !FreshIsValidName(newName)) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "invalid model name");
 	}
-	if (strcmp(oldName, newName) == 0) return FreshResult::success("model name unchanged");
 
 	FreshEvent event;
 	FreshResult result;
@@ -1276,7 +1308,11 @@ FreshResult Fresh::renameModel(const char *oldName, const char *newName) {
 		}
 		auto found = _models.find(oldName);
 		if (found == _models.end()) return FreshResult::failure(FreshStatus::ModelNotFound, "model not found");
+		if (found->second->quarantined) {
+			return FreshResult::failure(FreshStatus::CorruptData, "model is quarantined");
+		}
 		if (found->second->dropped) return FreshResult::failure(FreshStatus::InvalidModel, "model was dropped");
+		if (strcmp(oldName, newName) == 0) return FreshResult::success("model name unchanged");
 		if (_models.find(newName) != _models.end()) {
 			return FreshResult::failure(FreshStatus::ModelExists, "target model already exists");
 		}

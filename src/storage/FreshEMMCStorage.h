@@ -40,6 +40,7 @@ struct FreshEMMCConfig {
 	int data6Pin = -1;
 	int data7Pin = -1;
 #endif
+	FreshFileSystem fileSystem = FreshFileSystem::FatFS;
 };
 
 class FreshEMMCStorage final : public FreshStorage {

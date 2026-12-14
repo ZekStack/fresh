@@ -79,6 +79,10 @@ jobs:
         env:
           ARDUINOJSON_DIR: ${{ runner.temp }}/fresh-arduinojson/src
         run: python3 scripts/test_journal_preflight_host.py
+      - name: Exercise selectable flash filesystems
+        env:
+          ARDUINOJSON_DIR: ${{ runner.temp }}/fresh-arduinojson/src
+        run: python3 test/host/test_flash_storage.py
 
   arduino-lint:
     runs-on: ubuntu-24.04

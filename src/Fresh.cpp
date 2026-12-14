@@ -161,6 +161,10 @@ FreshResult Fresh::validateConfig(const FreshConfig &config) const {
 	    (config.syncTaskCore < 0 || config.syncTaskCore >= static_cast<BaseType_t>(portNUM_PROCESSORS))) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "sync task core is out of range");
 	}
+	if (config.recoveryPolicy != FreshRecoveryPolicy::Strict &&
+	    config.recoveryPolicy != FreshRecoveryPolicy::QuarantineFailedModels) {
+		return FreshResult::failure(FreshStatus::InvalidArgument, "invalid recovery policy");
+	}
 	if (config.compressionType != FreshCompressionType::MessagePack) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "unsupported compression type");
 	}
@@ -169,6 +173,9 @@ FreshResult Fresh::validateConfig(const FreshConfig &config) const {
 	}
 	if (config.maxDocumentBytes == 0 || config.maxDocumentBytes > FreshMaxPersistedPayloadBytes) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "document size limit is out of range");
+	}
+	if (!config.maxJournalBytes) {
+		return FreshResult::failure(FreshStatus::InvalidArgument, "journal budget must be positive");
 	}
 	if (config.maxJournalRecordBytes == 0 ||
 	    config.maxJournalRecordBytes > FreshMaxPersistedPayloadBytes) {
@@ -351,17 +358,14 @@ FreshResult Fresh::initWithStorage(
 		return manifestResult;
 	}
 
-	FreshGarbageCollectionResult startupGarbageCollection;
-	bool garbageCollectionAttempted = false;
-	FreshResult garbageCollectionResult = FreshCollectGarbageStorage(
-	    _rootPath,
-	    startupGarbageCollection,
-	    garbageCollectionAttempted
-	);
-	_diagnostics.garbageCollection.attempted = garbageCollectionAttempted;
-	_diagnostics.garbageCollection.degraded = !garbageCollectionResult;
-	_diagnostics.garbageCollection.message = garbageCollectionResult.message;
-	_diagnostics.garbageCollection.result = startupGarbageCollection;
+	auto &gc = _diagnostics.garbageCollection;
+	if (_diagnostics.degradedModelCount > 0) {
+		gc.message = "startup garbage collection skipped after degraded model load";
+	} else {
+		FreshResult collected = FreshCollectGarbageStorage(_rootPath, gc.result, gc.attempted);
+		gc.degraded = !collected;
+		gc.message = collected.message;
+	}
 
 	_initialized = true;
 	_lifecycle = Lifecycle::Running;
@@ -372,16 +376,12 @@ FreshResult Fresh::initWithStorage(
 		return taskResult;
 	}
 
-	if (_diagnostics.degradedModelCount > 0 && _diagnostics.garbageCollection.degraded) {
-		const size_t warningCount = _diagnostics.degradedModelCount +
-		                            std::max<size_t>(
-		                                1,
-		                                _diagnostics.garbageCollection.result.failedDirectories
-		                            );
-		return FreshResult::success("database initialized with recovery warnings", warningCount);
-	}
 	if (_diagnostics.degradedModelCount > 0) {
-		return FreshResult::success("database initialized with recovered models", _diagnostics.degradedModelCount);
+		return FreshResult::success(
+		    hasQuarantinedModelsLocked() ? "database initialized with quarantined models"
+		                                 : "database initialized with recovered models",
+		    _diagnostics.degradedModelCount
+		);
 	}
 	if (_diagnostics.garbageCollection.degraded) {
 		return FreshResult::success(
@@ -514,6 +514,8 @@ FreshResult Fresh::deinit(const FreshDeinitOptions &options) {
 		if (!lock) {
 			return FreshResult::failure(FreshStatus::InternalError, "failed to lock database during cleanup");
 		}
+		// Retained handles must stay invalid if this instance is reopened.
+		for (auto &entry : _models) entry.second->dropped = true;
 		_models.clear();
 		_diagnostics = FreshDiagnostics();
 		_onSync = nullptr;
@@ -777,6 +779,7 @@ const char *Fresh::loadStatusToString(FreshLoadStatus status) const {
 	case FreshLoadStatus::LoadedWithCorruptSnapshot: return "loaded with corrupt snapshot";
 	case FreshLoadStatus::LoadedWithCorruptJournal: return "loaded with corrupt journal";
 	case FreshLoadStatus::FailedToLoad: return "failed to load";
+	case FreshLoadStatus::Quarantined: return "quarantined";
 	}
 	return "unknown";
 }
