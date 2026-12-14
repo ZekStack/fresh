@@ -9,6 +9,9 @@
 using namespace fresh_backup_v2;
 
 FreshResult Fresh::validateBackupOptionsLocked(const FreshBackupOptions &options) const {
+	if (options.modelNames.empty() && hasQuarantinedModelsLocked()) {
+		return FreshResult::failure(FreshStatus::CorruptData, "full backup would include quarantined models");
+	}
 	std::set<std::string> selected;
 	for (const std::string &name : options.modelNames) {
 		if (!FreshIsValidName(name.c_str())) {
@@ -20,6 +23,9 @@ FreshResult Fresh::validateBackupOptionsLocked(const FreshBackupOptions &options
 		auto current = _models.find(name);
 		if (current == _models.end() || current->second->dropped) {
 			return FreshResult::failure(FreshStatus::ModelNotFound, "backup model was not found");
+		}
+		if (current->second->quarantined) {
+			return FreshResult::failure(FreshStatus::CorruptData, "backup model is quarantined");
 		}
 	}
 	return FreshResult::success("backup options valid", selected.size());

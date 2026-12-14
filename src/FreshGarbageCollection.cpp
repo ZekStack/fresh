@@ -143,7 +143,7 @@ FreshGarbageCollectionManifestSlot FreshReadGarbageCollectionManifestSlot(
 	const bool trailingBytes = file.available() != 0;
 	file.close();
 	if (read != static_cast<int>(bytes.size()) || trailingBytes ||
-	    FreshChecksum(bytes.data(), bytes.size()) != expectedChecksum) {
+	    FreshSlotCRC(generation, bytes.data(), bytes.size()) != expectedChecksum) {
 		slot.status = FreshGarbageCollectionSlotStatus::Corrupt;
 		slot.result = FreshResult::failure(
 		    FreshStatus::CorruptData,
@@ -281,6 +281,10 @@ FreshResult FreshCollectGarbageStorage(
 	if (slotA.status == FreshGarbageCollectionSlotStatus::Unavailable) return slotA.result;
 	if (slotB.status == FreshGarbageCollectionSlotStatus::Unavailable) return slotB.result;
 
+	if (slotA.status == FreshGarbageCollectionSlotStatus::Corrupt ||
+	    slotB.status == FreshGarbageCollectionSlotStatus::Corrupt) {
+		return FreshResult::failure(FreshStatus::CorruptData, "garbage collection requires intact manifest slots");
+	}
 	const FreshGarbageCollectionManifestSlot *activeSlot = nullptr;
 	if (slotA.status == FreshGarbageCollectionSlotStatus::Valid) activeSlot = &slotA;
 	if (slotB.status == FreshGarbageCollectionSlotStatus::Valid &&
@@ -300,6 +304,15 @@ FreshResult FreshCollectGarbageStorage(
 	    referencedStorageIds
 	);
 	if (!manifestResult) return manifestResult;
+	// A crash can land between the two registry writes. Preserve dependencies
+	// of both valid slots until a subsequent commit replaces the older one.
+	const auto *other = activeSlot == &slotA ? &slotB : &slotA;
+	if (other->status == FreshGarbageCollectionSlotStatus::Valid) {
+		std::set<std::string> fallback;
+		manifestResult = FreshValidateGarbageCollectionManifest(other->payload, fallback);
+		if (!manifestResult) return manifestResult;
+		referencedStorageIds.insert(fallback.begin(), fallback.end());
+	}
 
 	const std::string modelsPath = FreshJoinPath(rootPath, "models");
 	std::vector<FreshDirectoryEntry> modelEntries;

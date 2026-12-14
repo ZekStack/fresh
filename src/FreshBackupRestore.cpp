@@ -4,6 +4,7 @@
 #include "internal/FreshBackupFormat.h"
 #include "internal/FreshInternal.h"
 #include "internal/FreshMemory.h"
+#include "internal/FreshSegments.h"
 
 #include "FreshFile.h"
 #include "internal/FreshStorageContext.h"
@@ -112,7 +113,7 @@ bool FreshRemoveRestoreStorage(const std::string &modelPath) {
 	bool exists = false;
 	FreshResult existsResult = FreshFS.exists(modelPath.c_str(), exists);
 	if (!existsResult) return false;
-	return !exists || FreshFS.rmdir(modelPath.c_str());
+	return !exists || (FreshSegments::collect(modelPath, JsonDocument(&FreshJsonAllocator())) && FreshFS.rmdir(modelPath.c_str()));
 }
 
 FreshResult FreshValidateRestoreManifest(const JsonDocument &manifest) {
@@ -143,52 +144,6 @@ FreshResult FreshValidateRestoreManifest(const JsonDocument &manifest) {
 		}
 	}
 	return FreshResult::success("restore manifest valid");
-}
-
-FreshResult FreshValidateRestoreSnapshot(
-    const JsonDocument &payload,
-    const std::string &storageId,
-    FreshModelType type,
-    size_t expectedRecordCount
-) {
-	FreshResult jsonResult = FreshValidateJsonDocument(payload, "restore snapshot");
-	if (!jsonResult) return jsonResult;
-
-	const char *payloadStorageId = payload["storageId"] | "";
-	const char *payloadType = payload["type"] | "";
-	if ((payload["version"] | 0U) != FreshSnapshotVersion ||
-	    storageId != payloadStorageId ||
-	    strcmp(payloadType, FreshModelTypeToString(type)) != 0 ||
-	    !payload["appliedThroughSequence"].is<uint64_t>() ||
-	    payload["appliedThroughSequence"].as<uint64_t>() != 0 ||
-	    !payload["recordCount"].is<uint64_t>()) {
-		return FreshResult::failure(FreshStatus::CorruptData, "invalid restore snapshot metadata");
-	}
-
-	const char *arrayName = type == FreshModelType::Stream ? "entries" : "docs";
-	if (!payload[arrayName].is<JsonArrayConst>()) {
-		return FreshResult::failure(FreshStatus::CorruptData, "restore snapshot records are missing");
-	}
-	const uint64_t declaredCount = payload["recordCount"].as<uint64_t>();
-	JsonArrayConst records = payload[arrayName].as<JsonArrayConst>();
-	if (declaredCount > SIZE_MAX || static_cast<size_t>(declaredCount) != records.size() ||
-	    records.size() != expectedRecordCount) {
-		return FreshResult::failure(FreshStatus::CorruptData, "restore snapshot record count mismatch");
-	}
-
-	std::set<std::string> documentIds;
-	for (JsonVariantConst record : records) {
-		if (!record.is<JsonObjectConst>()) {
-			return FreshResult::failure(FreshStatus::CorruptData, "restore snapshot record is not an object");
-		}
-		if (type == FreshModelType::General) {
-			const char *id = record["_id"] | "";
-			if (*id == '\0' || !documentIds.insert(id).second) {
-				return FreshResult::failure(FreshStatus::CorruptData, "invalid restore snapshot document id");
-			}
-		}
-	}
-	return FreshResult::success("restore snapshot valid");
 }
 
 FreshResult FreshEncodeRestorePayload(
@@ -236,7 +191,7 @@ FreshRestoreSlotVerification FreshVerifyExactRestoreSlot(
 		return FreshRestoreSlotVerification::Invalid;
 	}
 
-	uint32_t checksum = 2166136261u;
+
 	uint8_t buffer[256];
 	size_t offset = 0;
 	while (offset < expected.size()) {
@@ -252,14 +207,12 @@ FreshRestoreSlotVerification FreshVerifyExactRestoreSlot(
 				input.close();
 				return FreshRestoreSlotVerification::Invalid;
 			}
-			checksum ^= buffer[i];
-			checksum *= 16777619u;
 		}
 		offset += chunkSize;
 	}
 	const bool trailing = input.available() != 0;
 	input.close();
-	if (trailing || checksum != expectedChecksum || checksum != FreshChecksum(expected.data(), expected.size())) {
+	if (trailing || expectedChecksum != FreshSlotCRC(generation, expected.data(), expected.size())) {
 		return FreshRestoreSlotVerification::Invalid;
 	}
 	return FreshRestoreSlotVerification::Exact;
@@ -301,7 +254,7 @@ FreshResult FreshProbeRestoreManifestSlot(
 	const bool trailing = input.available() != 0;
 	input.close();
 	if (read != static_cast<int>(bytes.size()) || trailing ||
-	    FreshChecksum(bytes.data(), bytes.size()) != checksum) {
+	    FreshSlotCRC(generation, bytes.data(), bytes.size()) != checksum) {
 		return FreshResult::success("manifest slot invalid");
 	}
 
@@ -369,7 +322,7 @@ FreshResult FreshCommitRestoreManifest(
 	FreshWriteU16(output, FreshSlotVersion);
 	FreshWriteU64(output, nextGeneration);
 	FreshWriteU32(output, static_cast<uint32_t>(encoded.size()));
-	FreshWriteU32(output, FreshChecksum(encoded.data(), encoded.size()));
+	FreshWriteU32(output, FreshSlotCRC(nextGeneration, encoded.data(), encoded.size()));
 	const size_t written = output.write(encoded.data(), encoded.size());
 	const bool writeFailed = output.getWriteError() != 0;
 	FreshResult durabilityResult = output.syncAndClose();
@@ -408,64 +361,6 @@ FreshResult FreshCommitRestoreManifest(
 	    FreshStatus::FileSystemError,
 	    "restore manifest commit could not be verified; reboot required"
 	);
-}
-
-FreshResult FreshWriteRestoreSnapshot(
-    const std::string &modelPath,
-    const std::string &storageId,
-    FreshModelType type,
-    size_t expectedRecordCount,
-    const JsonDocument &payload,
-    size_t maxSnapshotBytes
-) {
-	FreshResult semanticResult = FreshValidateRestoreSnapshot(
-	    payload,
-	    storageId,
-	    type,
-	    expectedRecordCount
-	);
-	if (!semanticResult) return semanticResult;
-
-	FreshBuffer encoded;
-	FreshResult encodedResult = FreshEncodeRestorePayload(
-	    payload,
-	    maxSnapshotBytes,
-	    "restore snapshot",
-	    encoded
-	);
-	if (!encodedResult) return encodedResult;
-
-	bool storagePathExists = false;
-	FreshResult existsResult = FreshFS.exists(modelPath.c_str(), storagePathExists);
-	if (!existsResult) return existsResult;
-	if (storagePathExists) {
-		return FreshResult::failure(FreshStatus::FileSystemError, "restore storage path already exists");
-	}
-	if (!FreshFS.mkdir(modelPath.c_str())) {
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to create restore storage directory");
-	}
-
-	const std::string slotPath = FreshRestoreSnapshotSlotPath(modelPath, 'b');
-	File output = FreshFS.open(slotPath.c_str(), "w");
-	if (!output) {
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to open restore snapshot slot");
-	}
-	FreshWriteU32(output, FreshSlotMagic);
-	FreshWriteU16(output, FreshSlotVersion);
-	FreshWriteU64(output, 1);
-	FreshWriteU32(output, static_cast<uint32_t>(encoded.size()));
-	FreshWriteU32(output, FreshChecksum(encoded.data(), encoded.size()));
-	const size_t written = output.write(encoded.data(), encoded.size());
-	const bool writeFailed = output.getWriteError() != 0;
-	FreshResult durabilityResult = output.syncAndClose();
-	if (writeFailed || written != encoded.size()) {
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to write restore snapshot");
-	}
-	if (!durabilityResult) return durabilityResult;
-	if (FreshVerifyExactRestoreSlot(slotPath, 1, encoded) != FreshRestoreSlotVerification::Exact) {
-		return FreshResult::failure(FreshStatus::CorruptData, "restore snapshot verification failed");
-	}
-	return FreshResult::success("restore snapshot written");
 }
 
 #if defined(FRESH_TESTING)
@@ -513,6 +408,9 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 		}
 		if (_stopping || _lifecycle != Lifecycle::Running) {
 			return FreshResult::failure(FreshStatus::Busy, "database is stopping");
+		}
+		if (hasQuarantinedModelsLocked()) {
+			return FreshResult::failure(FreshStatus::CorruptData, "cannot restore with quarantined models");
 		}
 	}
 	FreshStorageScope storageScope(_storage.get());
@@ -684,41 +582,15 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 		usedStorageIds.insert(storageId);
 	}
 
-	auto buildSnapshot = [&](const std::shared_ptr<FreshModel::State> &state,
-	                         JsonDocument &snapshot,
-	                         size_t &recordCount) -> FreshResult {
-		recordCount = state->type == FreshModelType::Stream ? state->streamEntries.size() : state->docs.size();
-		FreshResult result = FreshJsonSet(snapshot["version"], FreshSnapshotVersion, snapshot, "snapshot version");
-		if (!result) return result;
-		result = FreshJsonSet(snapshot["storageId"], state->storageId, snapshot, "snapshot storage id");
-		if (!result) return result;
-		result = FreshJsonSet(
-		    snapshot["type"],
-		    FreshModelTypeToString(state->type),
-		    snapshot,
-		    "snapshot type"
-		);
-		if (!result) return result;
-		result = FreshJsonSet(snapshot["appliedThroughSequence"], 0ULL, snapshot, "snapshot sequence");
-		if (!result) return result;
-		result = FreshJsonSet(snapshot["recordCount"], recordCount, snapshot, "snapshot count");
-		if (!result) return result;
-		JsonArray records;
-		const char *arrayName = state->type == FreshModelType::Stream ? "entries" : "docs";
-		result = FreshJsonCreateArray(snapshot[arrayName], snapshot, records, "snapshot records");
-		if (!result) return result;
+	auto capture = [](const auto &state) {
+		std::vector<FreshDocument> records;
 		if (state->type == FreshModelType::Stream) {
-			for (const FreshDocument &document : state->streamEntries) {
-				result = FreshJsonAdd(records, document.as<JsonVariantConst>(), snapshot, "snapshot stream entry");
-				if (!result) return result;
-			}
+			records.assign(state->streamEntries.begin(), state->streamEntries.end());
 		} else {
-			for (const auto &document : state->docs) {
-				result = FreshJsonAdd(records, document.second.as<JsonVariantConst>(), snapshot, "snapshot document");
-				if (!result) return result;
-			}
+			records.reserve(state->docs.size());
+			for (const auto &entry : state->docs) records.push_back(entry.second);
 		}
-		return FreshValidateRestoreSnapshot(snapshot, state->storageId, state->type, recordCount);
+		return records;
 	};
 
 	JsonDocument manifest(&FreshJsonAllocator());
@@ -757,13 +629,12 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 		return FreshResult::failure(FreshStatus::SizeLimitExceeded, "restore size calculation overflow");
 	}
 	for (const auto &entry : importedModels) {
-		JsonDocument snapshot(&FreshJsonAllocator());
-		size_t recordCount = 0;
-		FreshResult snapshotResult = buildSnapshot(entry.second, snapshot, recordCount);
-		if (!snapshotResult) return snapshotResult;
-		const size_t snapshotBytes = measureMsgPack(snapshot);
-		FreshResult snapshotSize = checkPayloadSize(snapshotBytes, maxSnapshotBytes, "snapshot");
-		if (!snapshotSize) return snapshotSize;
+		FreshSegments::Plan plan;
+		auto planned = FreshSegments::plan(capture(entry.second), maxSnapshotBytes, plan);
+		if (!planned) return planned;
+		size_t snapshotBytes = 0;
+		for (const auto &range : plan.ranges) snapshotBytes += range.bytes;
+		snapshotBytes += 2 * (128 + 64 * plan.ranges.size());
 		if (!FreshRestoreAddBytes(requiredBytes, FreshSlotHeaderSize) ||
 		    !FreshRestoreAddBytes(requiredBytes, snapshotBytes)) {
 			return FreshResult::failure(FreshStatus::SizeLimitExceeded, "restore size calculation overflow");
@@ -781,23 +652,10 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 			cleanupStaged();
 			return FreshResult::failure(FreshStatus::FileSystemError, "injected failure before restore snapshot");
 		}
-		JsonDocument snapshot(&FreshJsonAllocator());
-		size_t recordCount = 0;
-		FreshResult snapshotResult = buildSnapshot(entry.second, snapshot, recordCount);
-		if (!snapshotResult) {
-			cleanupStaged();
-			return snapshotResult;
-		}
 		const std::string path = modelPath(entry.second->storageId);
 		stagedPaths.push_back(path);
-		snapshotResult = FreshWriteRestoreSnapshot(
-		    path,
-		    entry.second->storageId,
-		    entry.second->type,
-		    recordCount,
-		    snapshot,
-		    maxSnapshotBytes
-		);
+		auto snapshotResult = FreshSegments::restore(path, entry.second->storageId, entry.second->type,
+		                                            capture(entry.second), maxSnapshotBytes);
 		if (!snapshotResult) {
 			cleanupStaged();
 			return snapshotResult;
@@ -903,7 +761,10 @@ FreshResult Fresh::restoreBackup(Stream &input, const FreshRestoreOptions &optio
 		_databaseRevision = nextDatabaseRevision;
 	}
 
-	bool cleanupDeferred = FreshRestoreShouldFail(FreshRestoreTestFailurePoint::BeforeCleanup);
+	// Replicate the committed registry before retiring the old model paths.
+	FreshRestoreManifestCommitState mirrorState;
+	const auto mirror = FreshCommitRestoreManifest(_rootPath, manifest, mirrorState);
+	bool cleanupDeferred = !mirror || FreshRestoreShouldFail(FreshRestoreTestFailurePoint::BeforeCleanup);
 	if (!cleanupDeferred) {
 		for (const auto &state : retiredModels) {
 			if (!state->storageId.empty() && !FreshRemoveRestoreStorage(modelPath(state->storageId))) {

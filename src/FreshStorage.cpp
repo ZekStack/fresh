@@ -1,6 +1,7 @@
 #include "Fresh.h"
 #include "internal/FreshInternal.h"
 #include "internal/FreshMemory.h"
+#include "internal/FreshSegments.h"
 
 #include "FreshFile.h"
 #include "internal/FreshStorageContext.h"
@@ -55,15 +56,6 @@ namespace {
 
 constexpr size_t FreshBackgroundJournalRecords = 16;
 constexpr size_t FreshBackgroundJournalBytes = 32 * 1024;
-constexpr size_t FreshBackgroundYieldItems = 16;
-
-void FreshPaceBackgroundSync(bool background, size_t &items) {
-	if (background && ++items == FreshBackgroundYieldItems) {
-		vTaskDelay(1);
-		items = 0;
-	}
-}
-
 struct FreshJournalSyncRecord {
 	FreshJournalSyncRecord() = default;
 	FreshJournalSyncRecord(const FreshJournalSyncRecord &) = delete;
@@ -97,7 +89,7 @@ struct FreshModelSyncBatch {
 	size_t snapshotRecordCount = 0;
 	std::vector<FreshJournalSyncRecord> records;
 	JsonDocument snapshot;
-	size_t snapshotPayloadBytes = 0;
+	FreshSegments::Plan segmentPlan;
 };
 
 struct FreshModelSyncResult {
@@ -195,9 +187,12 @@ FreshResult FreshReadSlotFile(
 	const bool headerOk = FreshReadU32(file, magic) && FreshReadU16(file, version) &&
 	                      FreshReadU64(file, slotGeneration) && FreshReadU32(file, payloadSize) &&
 	                      FreshReadU32(file, expectedChecksum);
-	if (!headerOk || magic != FreshSlotMagic || version != FreshSlotVersion || payloadSize == 0 ||
+	if (file.error() || (!headerOk && file.size() >= FreshSlotHeaderSize)) {
+		return FreshResult::failure(FreshStatus::FileSystemError, "failed to read durable slot header");
+	}
+	if (!headerOk || magic != FreshSlotMagic || version != FreshSlotVersion || !slotGeneration || payloadSize == 0 ||
 	    payloadSize > FreshMaxPersistedPayloadBytes || payloadSize > maxPayloadBytes ||
-	    file.available() < static_cast<int>(payloadSize)) {
+	    file.available() != static_cast<int>(payloadSize)) {
 		file.close();
 		return FreshResult::failure(FreshStatus::CorruptData, "invalid durable slot header");
 	}
@@ -216,9 +211,9 @@ FreshResult FreshReadSlotFile(
 	const int read = file.read(bytes.data(), bytes.size());
 	file.close();
 	if (read != static_cast<int>(bytes.size())) {
-		return FreshResult::failure(FreshStatus::CorruptData, "truncated durable slot");
+		return FreshResult::failure(FreshStatus::FileSystemError, "short durable slot read");
 	}
-	if (FreshChecksum(bytes.data(), bytes.size()) != expectedChecksum) {
+	if (FreshSlotCRC(slotGeneration, bytes.data(), bytes.size()) != expectedChecksum) {
 		return FreshResult::failure(FreshStatus::CorruptData, "durable slot checksum mismatch");
 	}
 
@@ -270,7 +265,7 @@ FreshSlotReadResult readDurableSlot(
 		uint64_t candidateGeneration = 0;
 		FreshResult readResult = FreshReadSlotFile(path, candidate, candidateGeneration, maxPayloadBytes);
 		if (!readResult) {
-			if (readResult.status == FreshStatus::OutOfMemory) {
+			if (readResult.status != FreshStatus::CorruptData) {
 				result.missing = false;
 				result.result = readResult;
 				return result;
@@ -342,7 +337,7 @@ FreshResult writeDurableSlot(
 	FreshWriteU16(file, FreshSlotVersion);
 	FreshWriteU64(file, nextGeneration);
 	FreshWriteU32(file, static_cast<uint32_t>(bytes.size()));
-	FreshWriteU32(file, FreshChecksum(bytes.data(), bytes.size()));
+	FreshWriteU32(file, FreshSlotCRC(nextGeneration, bytes.data(), bytes.size()));
 	const size_t written = file.write(bytes.data(), bytes.size());
 	const bool writeFailed = file.getWriteError() != 0;
 	FreshResult durabilityResult = file.syncAndClose();
@@ -406,15 +401,8 @@ FreshResult FreshValidateSnapshotPayload(
 	    !payload["recordCount"].is<uint64_t>()) {
 		return FreshResult::failure(FreshStatus::CorruptData, "invalid snapshot payload");
 	}
-	const char *arrayName = type == FreshModelType::Stream ? "entries" : "docs";
-	if (!payload[arrayName].is<JsonArrayConst>()) {
-		return FreshResult::failure(FreshStatus::CorruptData, "snapshot records are missing");
-	}
-	const uint64_t declaredCount = payload["recordCount"].as<uint64_t>();
-	const size_t actualCount = payload[arrayName].as<JsonArrayConst>().size();
-	if (declaredCount > SIZE_MAX || static_cast<size_t>(declaredCount) != actualCount ||
-	    actualCount != expectedRecordCount) {
-		return FreshResult::failure(FreshStatus::CorruptData, "snapshot record count mismatch");
+	if (!payload["segments"].is<JsonArrayConst>()) {
+		return FreshResult::failure(FreshStatus::CorruptData, "snapshot index missing");
 	}
 	return FreshResult::success();
 }
@@ -431,7 +419,7 @@ void FreshCaptureSnapshotDocuments(const Model &state, std::vector<FreshDocument
 
 FreshResult FreshBuildSnapshot(
     FreshModelSyncBatch &batch, const std::vector<FreshDocument> &documents,
-    FreshSyncReport &report, bool background
+    FreshSyncReport &report
 ) {
 #if defined(FRESH_TESTING)
 	if (auto callback = beforeCheckpoint.exchange(nullptr)) callback();
@@ -449,35 +437,9 @@ FreshResult FreshBuildSnapshot(
 	result = FreshJsonSet(snapshot["recordCount"], batch.snapshotRecordCount, snapshot, "snapshot count");
 	if (!result) return result;
 
-	JsonArray rows;
-	const char *arrayName = batch.type == FreshModelType::Stream ? "entries" : "docs";
-	result = FreshJsonCreateArray(snapshot[arrayName], snapshot, rows, "snapshot records");
+	result = FreshSegments::plan(documents, batch.maxSnapshotBytes, batch.segmentPlan);
+	report.expectedBytes = report.actualBytes = result ? batch.segmentPlan.dataBytes : result.affectedCount;
 	if (!result) return result;
-	size_t preparedItems = 0;
-	size_t documentBytes = 0;
-	for (const FreshDocument &doc : documents) {
-		FreshPaceBackgroundSync(background, preparedItems);
-		documentBytes += measureMsgPack(*doc);
-		if (documentBytes > batch.maxSnapshotBytes) {
-			report.actualBytes = documentBytes;
-			return FreshResult::failure(
-			    FreshStatus::SizeLimitExceeded, "snapshot size limit exceeded", documentBytes
-			);
-		}
-		result = FreshJsonAdd(rows, doc.as<JsonVariantConst>(), snapshot, "snapshot record");
-		if (!result) return result;
-	}
-	result = FreshValidateSnapshotPayload(
-	    snapshot, batch.storageId, batch.type, batch.checkpointSequence, batch.snapshotRecordCount
-	);
-	if (!result) return result;
-	batch.snapshotPayloadBytes = measureMsgPack(snapshot);
-	report.expectedBytes = report.actualBytes = batch.snapshotPayloadBytes;
-	if (batch.snapshotPayloadBytes > batch.maxSnapshotBytes) {
-		return FreshResult::failure(
-		    FreshStatus::SizeLimitExceeded, "snapshot size limit exceeded", batch.snapshotPayloadBytes
-		);
-	}
 	batch.snapshot = std::move(snapshot);
 	return FreshResult::success();
 }
@@ -508,14 +470,18 @@ FreshResult FreshBuildSyncManifest(const std::vector<FreshModelSyncBatch> &model
 	return FreshValidateManifestPayload(manifest);
 }
 
-FreshResult FreshWriteJournalRecord(File &file, const FreshJournalSyncRecord &record) {
-	FreshWriteU32(file, FreshJournalMagic);
-	FreshWriteU16(file, FreshJournalVersion);
-	file.write(static_cast<uint8_t>(record.op));
-	file.write(static_cast<uint8_t>(0));
-	FreshWriteU32(file, static_cast<uint32_t>(record.payload.size()));
-	FreshWriteU32(file, FreshChecksum(record.payload.data(), record.payload.size()));
-	if (file.write(record.payload.data(), record.payload.size()) != record.payload.size() ||
+#include "internal/FreshJournal.h"
+
+FreshResult FreshWriteJournalRecord(
+    File &file, const FreshJournalSyncRecord &record, uint8_t index, uint32_t &pageCRC
+) {
+	uint8_t header[FreshJournalHeaderSize];
+	pageCRC = FreshJournal::recordHeader(
+	    header, index, record.op, static_cast<uint32_t>(record.payload.size()),
+	    FreshCRC32(record.payload.data(), record.payload.size()), pageCRC
+	);
+	if (file.write(header, sizeof(header)) != sizeof(header) ||
+	    file.write(record.payload.data(), record.payload.size()) != record.payload.size() ||
 	    file.getWriteError() != 0) {
 		return FreshResult::failure(FreshStatus::FileSystemError, "failed to write journal");
 	}
@@ -523,7 +489,7 @@ FreshResult FreshWriteJournalRecord(File &file, const FreshJournalSyncRecord &re
 }
 
 FreshResult FreshWriteSnapshotBatch(
-    const FreshModelSyncBatch &batch,
+    FreshModelSyncBatch &batch, const std::vector<FreshDocument> &documents,
     bool &snapshotWritten,
     FreshSyncReport &report
 ) {
@@ -535,33 +501,26 @@ FreshResult FreshWriteSnapshotBatch(
 		return FreshResult::failure(FreshStatus::FileSystemError, "failed to create model directory");
 	}
 
-	FreshSlotReadResult slot = readDurableSlot(batch.path, FreshSnapshotFile, batch.maxSnapshotBytes);
-	if (!slot.result) {
-		return slot.result;
+	FreshSlotReadResult slot = readDurableSlot(batch.path, FreshSnapshotFile);
+	if (!slot.result) return slot.result;
+	if (slot.generation >= UINT64_MAX - 1) {
+		return FreshResult::failure(FreshStatus::InternalError, "snapshot generation exhausted");
 	}
-	JsonDocument verified(&FreshJsonAllocator());
-	FreshResult writeResult = writeDurableSlot(
-	    batch.path,
-	    FreshSnapshotFile,
-	    batch.snapshot,
-	    slot.generation,
-	    batch.maxSnapshotBytes,
-	    batch.snapshotPayloadBytes,
-	    &report,
-	    &verified
-	);
-	if (!writeResult) {
-		return writeResult;
-	}
-	FreshResult semanticResult = FreshValidateSnapshotPayload(
-	    verified,
-	    batch.storageId,
-	    batch.type,
-	    batch.checkpointSequence,
-	    batch.snapshotRecordCount
-	);
-	if (!semanticResult) {
-		return semanticResult;
+	report.attemptedWrite = true;
+	auto result = FreshSegments::stage(batch.path, slot.generation + 1, slot.payload,
+	                                   documents, batch.segmentPlan, batch.snapshot);
+	if (!result) return result;
+	const size_t descriptorBytes = measureMsgPack(batch.snapshot);
+	// The first verified descriptor publishes the checkpoint. Mirror only
+	// metadata before reclaiming anything used by the prior checkpoint.
+	for (unsigned copy = 0; copy < 2; ++copy) {
+		JsonDocument verified(&FreshJsonAllocator());
+		result = writeDurableSlot(batch.path, FreshSnapshotFile, batch.snapshot, slot.generation + copy,
+		                          FreshMaxPersistedPayloadBytes, descriptorBytes, &report, &verified);
+		if (!result) return result;
+		result = FreshValidateSnapshotPayload(verified, batch.storageId, batch.type,
+		                                      batch.checkpointSequence, batch.snapshotRecordCount);
+		if (!result) return result;
 	}
 	snapshotWritten = true;
 
@@ -580,13 +539,13 @@ FreshResult FreshWriteSnapshotBatch(
 			return FreshResult::failure(FreshStatus::FileSystemError, "snapshot written but journal cleanup failed");
 		}
 	}
-	return FreshResult::success("snapshot written");
+	return FreshSegments::collect(batch.path, batch.snapshot);
 }
 
 FreshModelSyncResult FreshWriteJournalPage(
     const FreshModelSyncBatch &batch,
     FreshSyncReport &report,
-    size_t maxJournalRecordBytes
+    size_t maxJournalRecordBytes, size_t maxJournalBytes, bool &compact
 ) {
 	FreshModelSyncResult result;
 	report.stage = FreshSyncStage::JournalWrite;
@@ -603,44 +562,69 @@ FreshModelSyncResult FreshWriteJournalPage(
 		return result;
 	}
 
-	File file = FreshFS.open(batch.journalPath.c_str(), "a");
-	if (!file) {
-		result.result = FreshResult::failure(FreshStatus::FileSystemError, "failed to open journal");
+	File file;
+	result.result = FreshFS.storage()->open(batch.journalPath.c_str(), FreshOpenMode::Append, file);
+	if (!result.result) return result;
+
+	size_t required = FreshJournal::PageSize + FreshJournal::CommitSize;
+	for (const auto &record : batch.records) required += FreshJournalHeaderSize + record.payload.size();
+	if (required > maxJournalBytes || file.size() > maxJournalBytes - required) {
+		// Do not append past the recovery budget, even if a checkpoint
+		// repeatedly fails. Capture the live model at a fresh cutoff instead.
+		compact = true;
+		result.result = file.close();
+		return result;
+	}
+	uint8_t header[FreshJournal::PageSize];
+	uint32_t pageCRC = FreshJournal::pageHeader(
+	    header, batch.storageId, file.size(), static_cast<uint8_t>(batch.records.size())
+	);
+	report.attemptedWrite = true;
+	if (file.error() || file.write(header, sizeof(header)) != sizeof(header)) {
+		result.result = FreshResult::failure(FreshStatus::FileSystemError, "failed to write journal page header");
 		return result;
 	}
 
 	size_t payloadBytes = 0;
+	uint8_t index = 0;
 #if defined(FRESH_TESTING)
 	const size_t interruptedRecord = partialJournalWriteRecord.exchange(0);
-	size_t recordNumber = 0;
 #endif
 	for (const FreshJournalSyncRecord &record : batch.records) {
-		report.expectedBytes = record.payload.size();
-		report.actualBytes = record.payload.size();
-		report.attemptedWrite = true;
+		report.expectedBytes = report.actualBytes = record.payload.size();
 #if defined(FRESH_TESTING)
-		if (++recordNumber == interruptedRecord) {
-			FreshWriteU32(file, FreshJournalMagic);
+		if (index + 1U == interruptedRecord) {
+			file.write('F');
+			file.write('R');
 			result.result = FreshResult::failure(FreshStatus::FileSystemError, "injected partial journal write");
 			return result;
 		}
 #endif
-		result.result = FreshWriteJournalRecord(file, record);
+		result.result = FreshWriteJournalRecord(file, record, index++, pageCRC);
 		if (!result.result) return result;
 		payloadBytes += record.payload.size();
 	}
 
 	report.expectedBytes = report.actualBytes = payloadBytes;
 	report.limitBytes = 0;
-	result.result = file.syncAndClose();
+	// Never publish a commit marker until the whole page has reached storage.
+	result.result = file.sync();
 #if defined(FRESH_TESTING)
 	journalSyncCount.fetch_add(1);
 	if (injectJournalSyncFailure.exchange(false)) {
 		result.result = FreshResult::failure(FreshStatus::FileSystemError, "injected journal sync failure");
 	}
 #endif
-	// A failed append or flush may have reached disk in part. Let the caller
-	// repair from live state before appending again and retire none of this page.
+	if (!result.result) return result;
+	uint8_t marker[FreshJournal::CommitSize];
+	FreshJournal::commitMarker(marker, pageCRC);
+	if (file.write(marker, sizeof(marker)) != sizeof(marker) || file.getWriteError() != 0) {
+		result.result = FreshResult::failure(FreshStatus::FileSystemError, "failed to commit journal page");
+		return result;
+	}
+	result.result = file.syncAndClose();
+	// The last sync can fail after a complete marker reached disk. Retire
+	// nothing and require snapshot repair before any further append.
 	if (result.result) {
 		result.recordsWritten = batch.records.size();
 		result.bytesWritten = payloadBytes;
@@ -659,6 +643,10 @@ FreshModelSyncResult FreshDeleteModelBatch(const FreshModelSyncBatch &batch, Fre
 	if (!existsResult) {
 		result.result = existsResult;
 		return result;
+	}
+	if (directoryExists) {
+		result.result = FreshSegments::collect(batch.path, JsonDocument(&FreshJsonAllocator()));
+		if (!result.result) return result;
 	}
 	if (directoryExists && !FreshFS.rmdir(batch.path.c_str())) {
 		result.result = FreshResult::failure(FreshStatus::FileSystemError, "failed to remove model directory");
@@ -694,6 +682,27 @@ bool FreshShouldCheckpointBytes(size_t previous, size_t added, size_t threshold)
 }
 
 } // namespace
+
+FreshResult FreshSegments::restore(
+    const std::string &path, const std::string &id, FreshModelType type,
+    const std::vector<FreshDocument> &documents, size_t limit
+) {
+	bool exists = false;
+	auto result = FreshFS.exists(path.c_str(), exists);
+	if (!result) return result;
+	if (exists) return FreshResult::failure(FreshStatus::FileSystemError, "restore target exists");
+	FreshModelSyncBatch batch;
+	batch.storageId = id;
+	batch.type = type;
+	batch.path = path;
+	batch.journalPath = FreshJoinPath(path, FreshJournalFile);
+	batch.maxSnapshotBytes = limit;
+	FreshSyncReport report;
+	result = FreshBuildSnapshot(batch, documents, report);
+	if (!result) return result;
+	bool written = false;
+	return FreshWriteSnapshotBatch(batch, documents, written, report);
+}
 
 std::string Fresh::modelPath(const std::string &storageId) const {
 	return FreshJoinPath(FreshJoinPath(_rootPath, "models"), storageId);
@@ -780,7 +789,25 @@ FreshResult Fresh::readManifest() {
 		return manifestSlot.result;
 	}
 	if (manifestSlot.missing) {
-		return FreshResult::success("manifest not found");
+		std::vector<FreshDirectoryEntry> entries;
+		FreshResult listing = FreshCurrentStorage()->listDirectory(FreshJoinPath(_rootPath, "models").c_str(), entries);
+		if (!listing) return listing;
+		if (!entries.empty()) {
+			return FreshResult::failure(FreshStatus::CorruptData, "manifest missing with existing model data");
+		}
+		// Publish the empty registry before the first model can leave an
+		// orphan. A reset during provisioning can only leave a staging file.
+		JsonDocument empty(&FreshJsonAllocator());
+		auto created = FreshBuildSyncManifest({}, empty);
+		if (!created) return created;
+		const size_t bytes = measureMsgPack(empty);
+		created = writeDurableSlot(_rootPath, "provision", empty, 0, FreshMaxPersistedPayloadBytes, bytes);
+		if (!created) return created;
+		created = FreshCurrentStorage()->rename(
+		    FreshSlotPath(_rootPath, "provision", 'b').c_str(),
+		    FreshSlotPath(_rootPath, FreshManifestFile, 'b').c_str());
+		if (!created) return created;
+		return writeDurableSlot(_rootPath, FreshManifestFile, empty, 1, FreshMaxPersistedPayloadBytes, bytes);
 	}
 	FreshResult manifestValid = FreshValidateManifestPayload(manifestSlot.payload);
 	if (!manifestValid) {
@@ -794,7 +821,7 @@ FreshResult Fresh::readManifest() {
 	for (JsonObjectConst modelObject : modelsArray) {
 		const char *name = modelObject["name"] | "";
 		const char *storageId = modelObject["storageId"] | "";
-		const char *type = modelObject["type"] | "general";
+		const char *type = modelObject["type"] | "";
 		if (!FreshIsValidName(name) || !FreshIsValidName(storageId) ||
 		    (strcmp(type, "general") != 0 && strcmp(type, "stream") != 0)) {
 			return FreshResult::failure(FreshStatus::CorruptData, "manifest contains invalid model metadata");
@@ -813,14 +840,24 @@ FreshResult Fresh::readManifest() {
 		info.storageId = state->storageId;
 		FreshResult loadResult = loadModel(state, info);
 		FreshLoadStatus loadStatus = loadResult ? FreshLoadStatusFromResult(loadResult)
-		                                       : FreshLoadStatus::FailedToLoad;
+		                                        : FreshLoadStatus::FailedToLoad;
+		if (!loadResult && loadResult.status == FreshStatus::CorruptData &&
+		    _config.recoveryPolicy == FreshRecoveryPolicy::QuarantineFailedModels) {
+			// Reserve the registry entry and immutable storage ID. An incomplete
+			// prefix must never become a writable baseline or a backup source.
+			state->quarantined = true;
+			state->dirty = state->snapshotRequired = false;
+			state->docs.clear();
+			state->streamEntries.clear();
+			loadStatus = FreshLoadStatus::Quarantined;
+		}
 		info.status = loadStatus;
 		info.degraded = loadStatus != FreshLoadStatus::LoadedOk;
 		info.message = loadResult.message;
 		if (info.degraded) {
 			_diagnostics.degradedModelCount++;
 		}
-		if (!loadResult || loadStatus == FreshLoadStatus::FailedToLoad) {
+		if (loadStatus == FreshLoadStatus::FailedToLoad) {
 			if (failedCount == 0) firstFailedIndex = _diagnostics.modelLoads.size();
 			failedCount++;
 		}
@@ -836,7 +873,8 @@ FreshResult Fresh::readManifest() {
 		    "); snapshot [" + statusToString(first.snapshotStatus) + "]: " +
 		    first.snapshotMessage + "; journal [" + statusToString(first.journalStatus) +
 		    "]: " + first.journalMessage;
-		return FreshResult::failure(FreshStatus::CorruptData, message.c_str());
+		return FreshResult::failure(first.snapshotStatus != FreshStatus::Ok
+		    ? first.snapshotStatus : first.journalStatus, message.c_str());
 	}
 	if (_diagnostics.degradedModelCount > 0) {
 		return FreshResult::success("manifest loaded with recovered models", _diagnostics.degradedModelCount);
@@ -900,7 +938,10 @@ FreshResult Fresh::writeManifest(
 	if (!valid) {
 		return valid;
 	}
-	return FreshResult::success("manifest written");
+	// Do not retire model directories while a valid fallback still references
+	// the previous registry. Replicate just the small verified descriptor.
+	return writeDurableSlot(_rootPath, FreshManifestFile, manifest, slot.generation + 1,
+	                        FreshMaxPersistedPayloadBytes, payloadBytes, report);
 }
 
 FreshResult Fresh::applyRecord(
@@ -941,14 +982,14 @@ FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state,
 	FreshSlotReadResult snapshotSlot = readDurableSlot(
 	    modelPath(state->storageId),
 	    FreshSnapshotFile,
-	    _config.maxSnapshotBytes
+	    FreshMaxPersistedPayloadBytes
 	);
 	if (!snapshotSlot.result) {
 		state->degraded = true;
 		return snapshotSlot.result;
 	}
 	if (snapshotSlot.missing) {
-		return FreshLoadResult(FreshLoadStatus::LoadedOk, "snapshot not found");
+		return FreshResult::failure(FreshStatus::CorruptData, "snapshot not found");
 	}
 	if (!snapshotSlot.payload["appliedThroughSequence"].is<uint64_t>() ||
 	    !snapshotSlot.payload["recordCount"].is<uint64_t>()) {
@@ -976,38 +1017,23 @@ FreshResult Fresh::loadSnapshot(const std::shared_ptr<FreshModel::State> &state,
 	// Match the live index so installing the snapshot can transfer the nodes.
 	FreshModel::State::RecordIndex loadedDocs(state->docs.get_allocator());
 	std::deque<FreshDocument> loadedStreamEntries;
-	if (state->type == FreshModelType::Stream) {
-		for (JsonVariantConst entry : snapshotSlot.payload["entries"].as<JsonArrayConst>()) {
-			JsonDocument copy;
-			FreshResult cloneResult = FreshCloneJson(copy, entry, "snapshot stream entry");
-			if (!cloneResult) {
-				state->degraded = true;
-				return cloneResult;
-			}
-			FreshDocument record;
-			cloneResult = record.assign(std::move(copy), _config.memory.allocation);
-			if (!cloneResult) return cloneResult;
-			loadedStreamEntries.push_back(std::move(record));
-		}
-	} else {
-		for (JsonVariantConst entry : snapshotSlot.payload["docs"].as<JsonArrayConst>()) {
-			JsonDocument copy;
-			FreshResult cloneResult = FreshCloneJson(copy, entry, "snapshot document");
-			if (!cloneResult) {
-				state->degraded = true;
-				return cloneResult;
-			}
-			const char *id = copy["_id"] | "";
-			if (*id == '\0' || loadedDocs.find(id) != loadedDocs.end()) {
-				state->degraded = true;
+	auto loaded = FreshSegments::read(modelPath(state->storageId), snapshotSlot.payload,
+	    _config.maxSnapshotBytes, _config.memory.allocation, [&](JsonDocument &&doc) {
+		std::string id;
+		if (state->type == FreshModelType::General) {
+			id = doc["_id"] | "";
+			if (id.empty() || loadedDocs.count(id)) {
 				return FreshResult::failure(FreshStatus::CorruptData, "snapshot contains invalid document id");
 			}
-			FreshDocument record;
-			cloneResult = record.assign(std::move(copy), _config.memory.allocation);
-			if (!cloneResult) return cloneResult;
-			loadedDocs.emplace(id, std::move(record));
 		}
-	}
+		FreshDocument record;
+		auto assigned = record.assign(std::move(doc), _config.memory.allocation);
+		if (!assigned) return assigned;
+		if (state->type == FreshModelType::Stream) loadedStreamEntries.push_back(std::move(record));
+		else loadedDocs.emplace(std::move(id), std::move(record));
+		return FreshResult::success();
+	});
+	if (!loaded) return loaded;
 
 	state->docs = std::move(loadedDocs);
 	state->streamEntries = std::move(loadedStreamEntries);
@@ -1030,174 +1056,127 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state, 
 		return FreshLoadResult(FreshLoadStatus::LoadedOk, "journal not found");
 	}
 
-	File file = FreshFS.open(path.c_str(), "r");
-	if (!file) {
-		state->degraded = true;
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to open journal");
-	}
-
-	bool journalRecovered = false;
-	bool journalCleanupNeeded = false;
-	constexpr size_t replayRecordYieldBudget = 32;
-	constexpr uint32_t replayTimeYieldBudgetMS = 10;
-	uint32_t lastReplayYieldAt = millis();
-	size_t replayRecordsSinceYield = 0;
-	auto cooperativeReplayYield = [&](bool recordCompleted) {
-		if (recordCompleted) replayRecordsSinceYield++;
-		const uint32_t now = millis();
-		if (replayRecordsSinceYield < replayRecordYieldBudget &&
-		    static_cast<uint32_t>(now - lastReplayYieldAt) < replayTimeYieldBudgetMS) {
-			return;
-		}
-		delay(1);
-		lastReplayYieldAt = millis();
-		replayRecordsSinceYield = 0;
+	File file;
+	FreshResult opened = FreshFS.storage()->open(path.c_str(), FreshOpenMode::Read, file);
+	if (!opened) return opened;
+	const size_t length = file.size();
+	FreshJournal::Reader input{file, length};
+	const auto readFailure = [] {
+		return FreshResult::failure(FreshStatus::FileSystemError, "failed to read journal");
 	};
-	while (file.available() > 0) {
-		cooperativeReplayYield(false);
-		uint32_t magic = 0;
-		uint16_t version = 0;
-		uint8_t opByte = 0;
-		uint8_t reserved = 0;
-		uint32_t payloadSize = 0;
-		uint32_t expectedChecksum = 0;
-		if (!FreshReadU32(file, magic) || !FreshReadU16(file, version)) {
-			state->degraded = true;
-			journalRecovered = true;
-			break;
+	if (file.error()) return readFailure();
+	uint64_t previous = 0;
+	bool incomplete = false;
+	bool cleanup = false;
+	size_t recordsSinceYield = 0;
+	uint32_t lastYield = millis();
+	while (input.remaining > 0) {
+		const size_t offset = length - input.remaining;
+		uint8_t header[FreshJournal::PageSize] = {};
+		if (!input.read(header, sizeof(header))) return readFailure();
+		const uint8_t count = header[7];
+		uint8_t expected[FreshJournal::PageSize];
+		uint32_t pageCRC = FreshJournal::pageHeader(expected, state->storageId, offset, count);
+		if ((input.taken >= 8 && (count == 0 || count > FreshBackgroundJournalRecords)) ||
+		    memcmp(header, expected, input.taken) != 0) {
+			return FreshResult::failure(FreshStatus::CorruptData, "invalid journal page header");
 		}
-		if (file.available() < 10) {
-			state->degraded = true;
-			journalRecovered = true;
-			break;
-		}
-		opByte = file.read();
-		reserved = file.read();
-		(void)reserved;
-		if (!FreshReadU32(file, payloadSize) || !FreshReadU32(file, expectedChecksum)) {
-			state->degraded = true;
-			journalRecovered = true;
-			break;
-		}
-		if (version != FreshJournalVersion) {
-			state->degraded = true;
-			file.close();
-			return FreshResult::failure(FreshStatus::CorruptData, "unsupported journal version");
-		}
-		if (magic != FreshJournalMagic || payloadSize == 0 ||
-		    payloadSize > FreshMaxPersistedPayloadBytes ||
-		    payloadSize > _config.maxJournalRecordBytes) {
-			state->degraded = true;
-			journalRecovered = true;
-			break;
-		}
-		if (file.available() < static_cast<int>(payloadSize)) {
-			state->degraded = true;
-			journalRecovered = true;
+		if (input.taken < sizeof(header)) {
+			incomplete = true;
 			break;
 		}
 
-		FreshBuffer payload;
-		FreshResult allocation = FreshAllocateBuffer(
-		    payload,
-		    payloadSize,
-		    "journal payload",
-		    FreshAllocationCategory::JournalPayload
-		);
-		if (!allocation) {
-			file.close();
-			return allocation;
-		}
-		if (file.read(payload.data(), payloadSize) != static_cast<int>(payloadSize)) {
-			state->degraded = true;
-			journalRecovered = true;
-			break;
-		}
-		cooperativeReplayYield(false);
-		if (FreshChecksum(payload.data(), payload.size()) != expectedChecksum) {
-			state->degraded = true;
-			journalRecovered = true;
-			break;
-		}
-
-		JsonDocument recordDoc(&FreshJsonAllocator());
-		DeserializationError error = deserializeMsgPack(recordDoc, payload.data(), payload.size());
-		if (error || recordDoc.overflowed()) {
-			if (error == DeserializationError::NoMemory || recordDoc.overflowed()) {
-				file.close();
-				return FreshResult::failure(FreshStatus::OutOfMemory, "failed to decode journal record");
+		// Hold at most one page. No operation, including a delete or stream
+		// eviction, reaches the model until the entire page is committed.
+		std::unique_ptr<FreshPendingRecord[]> page(new (std::nothrow) FreshPendingRecord[count]);
+		if (!page) return FreshResult::failure(FreshStatus::OutOfMemory, "failed to allocate journal page");
+		size_t pageBytes = 0;
+		size_t replayBytes = 0;
+		for (uint8_t index = 0; index < count; ++index) {
+			FreshPendingRecord &record = page[index];
+			uint8_t frame[FreshJournalHeaderSize] = {};
+			if (!input.read(frame, sizeof(frame))) return readFailure();
+			const uint32_t size = FreshJournal::get32(frame + 4);
+			const uint32_t payloadCRC = FreshJournal::get32(frame + 8);
+			if (input.taken >= 4 &&
+			    (!FreshParseJournalOp(frame[3], record.op) ||
+			     (record.op == FreshJournalOp::Append) != (state->type == FreshModelType::Stream))) {
+				return FreshResult::failure(FreshStatus::CorruptData, "invalid journal operation");
 			}
-			state->degraded = true;
-			journalRecovered = true;
-			break;
-		}
+			pageCRC = FreshJournal::recordHeader(expected, index, record.op, size, payloadCRC, pageCRC);
+			if (memcmp(frame, expected, input.taken) != 0 || (input.taken >= 8 && size == 0) ||
+			    size > FreshMaxPersistedPayloadBytes || size > _config.maxJournalRecordBytes ||
+			    (count > 1 && size > FreshBackgroundJournalBytes - pageBytes)) {
+				return FreshResult::failure(FreshStatus::CorruptData, "invalid journal record header");
+			}
+			if (input.taken < sizeof(frame)) {
+				incomplete = true;
+				break;
+			}
 
-		FreshPendingRecord record;
-		if (!FreshParseJournalOp(opByte, record.op)) {
-			state->degraded = true;
-			journalRecovered = true;
-			break;
-		}
-		const char *payloadOp = recordDoc["op"] | "";
-		record.sequence = recordDoc["sequence"] | 0ULL;
-		const uint64_t maxEntries = recordDoc["maxEntries"] | 0ULL;
-		if (strcmp(payloadOp, FreshJournalOpToString(record.op)) != 0 || record.sequence == 0 ||
-		    record.sequence == UINT64_MAX || maxEntries > SIZE_MAX ||
-		    (record.op != FreshJournalOp::Append && maxEntries != 0)) {
-			state->degraded = true;
-			journalRecovered = true;
-			break;
-		}
-		record.maxEntries = static_cast<size_t>(maxEntries);
-		if (advanceSequence) _nextPendingSequence = std::max(_nextPendingSequence, record.sequence + 1);
-		if (record.sequence <= state->checkpointSequence) {
-			journalCleanupNeeded = true;
-			cooperativeReplayYield(true);
-			continue;
-		}
-		if (record.sequence <= state->lastSequence) {
-			state->degraded = true;
-			journalRecovered = true;
-			break;
-		}
-		record.id = recordDoc["id"] | "";
-		if (record.op != FreshJournalOp::Delete) {
-			JsonDocument document;
-			FreshResult cloneResult = FreshCloneJson(
-			    document,
-			    recordDoc["doc"].as<JsonVariantConst>(),
-			    "journal document"
+			FreshBuffer payload;
+			FreshResult allocation = FreshAllocateBuffer(
+			    payload, std::min<size_t>(size, input.remaining), "journal payload",
+			    FreshAllocationCategory::JournalPayload
 			);
-			if (cloneResult) {
-				cloneResult = record.doc.assign(std::move(document), _config.memory.allocation);
+			if (!allocation) return allocation;
+			if (!input.read(payload.data(), size)) return readFailure();
+			if (input.taken < size) {
+				if (FreshJournal::containsCommit(payload)) {
+					return FreshResult::failure(FreshStatus::CorruptData, "commit inside short journal record");
+				}
+				incomplete = true;
+				break;
 			}
-			if (!cloneResult) {
-				state->degraded = true;
-				file.close();
-				return cloneResult;
+			if (FreshCRC32(payload.data(), payload.size()) != payloadCRC) {
+				return FreshResult::failure(FreshStatus::CorruptData, "journal payload checksum mismatch");
+			}
+			FreshResult decoded = FreshJournal::decode(payload, record, previous, _config.memory.allocation);
+			if (!decoded) return decoded;
+			previous = record.sequence;
+			pageBytes += size;
+			if (record.sequence > state->checkpointSequence) replayBytes += size;
+			if (++recordsSinceYield >= 32 || static_cast<uint32_t>(millis() - lastYield) >= 10) {
+				delay(1);
+				lastYield = millis();
+				recordsSinceYield = 0;
 			}
 		}
-		FreshResult applyResult = applyRecord(state, record);
-		if (!applyResult) {
-			state->degraded = true;
-			file.close();
-			return applyResult;
+		if (incomplete) break;
+
+		uint8_t marker[FreshJournal::CommitSize];
+		FreshJournal::commitMarker(expected, pageCRC);
+		if (!input.read(marker, sizeof(marker))) return readFailure();
+		if (memcmp(marker, expected, input.taken) != 0) {
+			return FreshResult::failure(FreshStatus::CorruptData, "invalid journal commit marker");
 		}
-		state->recordsSinceSnapshot++;
-		if (payloadSize > std::numeric_limits<size_t>::max() - state->bytesSinceSnapshot) {
-			file.close();
+		if (input.taken < sizeof(marker)) {
+			incomplete = true;
+			break;
+		}
+		if (replayBytes > SIZE_MAX - state->bytesSinceSnapshot) {
 			return FreshResult::failure(FreshStatus::CorruptData, "journal byte counter overflow");
 		}
-		state->bytesSinceSnapshot += payloadSize;
-		cooperativeReplayYield(true);
+		for (uint8_t index = 0; index < count; ++index) {
+			const auto &record = page[index];
+			if (record.sequence <= state->checkpointSequence) {
+				cleanup = true;
+				continue;
+			}
+			FreshResult applied = applyRecord(state, record);
+			if (!applied) return applied;
+			++state->recordsSinceSnapshot;
+		}
+		state->bytesSinceSnapshot += replayBytes;
+		if (advanceSequence) _nextPendingSequence = std::max(_nextPendingSequence, previous + 1);
 	}
-	file.close();
-	if (journalRecovered || journalCleanupNeeded) {
-		state->snapshotRequired = true;
-	}
+	FreshResult closed = file.close();
+	if (!closed) return closed;
+	if (incomplete || cleanup) state->snapshotRequired = true;
+	if (incomplete) state->degraded = true;
 	return FreshLoadResult(
-	    journalRecovered ? FreshLoadStatus::LoadedWithRecoveredJournal : FreshLoadStatus::LoadedOk,
-	    journalRecovered ? "journal recovered with corruption" : "journal loaded"
+	    incomplete ? FreshLoadStatus::LoadedWithRecoveredJournal : FreshLoadStatus::LoadedOk,
+	    incomplete ? "ignored incomplete journal page" : "journal loaded"
 	);
 }
 
@@ -1205,53 +1184,35 @@ FreshResult Fresh::loadModel(
     const std::shared_ptr<FreshModel::State> &state, FreshModelLoadInfo &info
 ) {
 	FreshResult snapshotResult = loadSnapshot(state);
-	const bool snapshotFailed = !snapshotResult;
-	FreshResult journalResult = loadJournal(state);
-	const bool journalFailed = !journalResult;
 	info.snapshotStatus = snapshotResult.status;
 	info.snapshotMessage = snapshotResult.message;
+	if (!snapshotResult) {
+		// Journals are deltas. Even a perfectly valid journal cannot establish
+		// completeness when its checkpoint is absent or unreadable.
+		bool exists = false;
+		auto probe = FreshFS.exists(modelFile(state->storageId, FreshJournalFile).c_str(), exists);
+		info.journalStatus = probe.status;
+		info.journalMessage = !probe ? probe.message : exists ? "journal skipped: missing baseline" : "journal not found";
+		return snapshotResult;
+	}
+	FreshResult journalResult = loadJournal(state);
 	info.journalStatus = journalResult.status;
 	info.journalMessage = journalResult.message;
-	const std::string &journalMessage = journalResult.message;
-
-	FreshLoadStatus status = FreshLoadStatus::LoadedOk;
+	if (!journalResult) return journalResult;
+	FreshLoadStatus status = FreshLoadStatusFromResult(journalResult);
 	const char *message = "model loaded";
-	if (snapshotResult.status == FreshStatus::OutOfMemory) {
-		status = FreshLoadStatus::FailedToLoad;
-		message = "out of memory loading snapshot";
-	} else if (snapshotFailed && journalFailed) {
-		status = FreshLoadStatus::FailedToLoad;
-		message = "failed to load snapshot and journal";
-	} else if (snapshotFailed && journalMessage == "journal not found") {
-		status = FreshLoadStatus::FailedToLoad;
-		message = "failed to load snapshot and journal";
-	} else if (snapshotFailed) {
+	if (status == FreshLoadStatus::LoadedWithRecoveredJournal) {
+		message = "model loaded with recovered journal";
+	} else if (FreshLoadStatusFromResult(snapshotResult) == FreshLoadStatus::LoadedWithCorruptSnapshot) {
 		status = FreshLoadStatus::LoadedWithCorruptSnapshot;
-		message = "model loaded with corrupt snapshot";
-	} else if (journalFailed) {
-		status = FreshLoadStatus::FailedToLoad;
-		message = "failed to load journal";
-	} else {
-		FreshLoadStatus snapshotStatus = FreshLoadStatusFromResult(snapshotResult);
-		FreshLoadStatus journalStatus = FreshLoadStatusFromResult(journalResult);
-		if (snapshotStatus == FreshLoadStatus::LoadedWithCorruptSnapshot) {
-			status = snapshotStatus;
-			message = "model loaded with recovered snapshot slot";
-		} else if (journalStatus == FreshLoadStatus::LoadedWithRecoveredJournal) {
-			status = journalStatus;
-			message = "model loaded with recovered journal";
-		}
+		message = "model loaded with recovered snapshot slot";
 	}
-
-	state->hasDurableBaseline = status != FreshLoadStatus::FailedToLoad;
+	state->hasDurableBaseline = true;
 	state->snapshotRequired = state->snapshotRequired || status == FreshLoadStatus::LoadedWithCorruptSnapshot;
 	state->durableSequence = state->lastSequence;
 	state->dirty = state->snapshotRequired;
 	state->pending.clear();
 	state->degraded = status != FreshLoadStatus::LoadedOk;
-	if (status == FreshLoadStatus::FailedToLoad) {
-		return FreshResult::failure(FreshStatus::CorruptData, message, static_cast<size_t>(status));
-	}
 	return FreshLoadResult(status, message);
 }
 
@@ -1400,6 +1361,7 @@ FreshResult Fresh::syncDirtyImpl(
 		      FreshShouldCheckpointBytes(state.bytesSinceSnapshot, 0, _config.snapshotBytesThreshold)));
 	};
 	const auto ready = [&](const FreshModel::State &state) {
+		if (state.quarantined) return false;
 		if (!state.hasDurableBaseline || state.snapshotRequired) {
 			return !paged || state.checkpointRetry.ready(millis());
 		}
@@ -1465,9 +1427,11 @@ FreshResult Fresh::syncDirtyImpl(
 					}
 					model.records.push_back(std::move(record));
 				}
-				FreshResult space = checkFreeSpace(pendingBytes + pending.size() * FreshJournalHeaderSize);
+				FreshResult space = checkFreeSpace(pendingBytes + pending.size() * FreshJournalHeaderSize +
+				                                  FreshJournal::PageSize + FreshJournal::CommitSize);
 				if (!space) return space;
-				written = FreshWriteJournalPage(model, report, _config.maxJournalRecordBytes);
+				written = FreshWriteJournalPage(model, report, _config.maxJournalRecordBytes,
+				                                _config.maxJournalBytes, repair);
 				return written.result;
 			}();
 			{
@@ -1499,21 +1463,24 @@ FreshResult Fresh::syncDirtyImpl(
 			model.records.clear();
 			if (background != nullptr && report.attemptedWrite) vTaskDelay(1);
 			if (!written.result) return written.result;
-			if (paged) break;
+			if (paged || repair) break;
 		}
 
 		std::vector<FreshDocument> documents;
 		{
 			FreshLock lock(*_mutex);
 			if (stale(model, *state)) return FreshResult::success();
-			if (paged && !state->checkpointRetry.ready(millis())) return FreshResult::success();
+			if (paged && !state->checkpointRetry.ready(millis())) {
+				if (repair) state->snapshotRequired = true;
+				return FreshResult::success();
+			}
 			if (!repair && !needsCheckpoint(*state)) return FreshResult::success();
 			model.checkpointSequence = repair ? state->lastSequence : state->durableSequence;
 			if (repair) FreshCaptureSnapshotDocuments(*state, documents);
 		}
 		describe(FreshSyncStage::Preflight, FreshSyncPayload::Snapshot, model.name, model.maxSnapshotBytes);
 		bool snapshotWritten = false;
-		bool needsRepair = false;
+
 		FreshResult checkpoint = [&]() -> FreshResult {
 			if (!repair) {
 				// Replay into private state without updating the live sequence allocator.
@@ -1522,27 +1489,25 @@ FreshResult Fresh::syncDirtyImpl(
 				replay->type = model.type;
 				FreshResult result = loadSnapshot(replay, false);
 				if (!result) {
-					needsRepair = result.status == FreshStatus::CorruptData;
 					return result;
 				}
 				result = loadJournal(replay, false);
 				if (!result) {
-					needsRepair = result.status == FreshStatus::CorruptData;
 					return result;
 				}
 				if (FreshLoadStatusFromResult(result) == FreshLoadStatus::LoadedWithRecoveredJournal ||
 				    replay->lastSequence != model.checkpointSequence) {
-					needsRepair = true;
 					return FreshResult::failure(FreshStatus::CorruptData, "checkpoint replay did not reach a clean durable sequence");
 				}
 				FreshCaptureSnapshotDocuments(*replay, documents);
 			}
-			FreshResult result = FreshBuildSnapshot(model, documents, report, background != nullptr);
+			FreshResult result = FreshBuildSnapshot(model, documents, report);
 			if (!result) return result;
-			result = checkFreeSpace(FreshSlotHeaderSize + model.snapshotPayloadBytes);
+			result = checkFreeSpace(2 * (FreshSlotHeaderSize + measureMsgPack(model.snapshot) +
+			                             32 + 64 * model.segmentPlan.ranges.size()));
 			if (!result) return result;
 			report.stage = FreshSyncStage::SnapshotWrite;
-			return FreshWriteSnapshotBatch(model, snapshotWritten, report);
+			return FreshWriteSnapshotBatch(model, documents, snapshotWritten, report);
 		}();
 		model.snapshot.clear();
 		{
@@ -1560,7 +1525,7 @@ FreshResult Fresh::syncDirtyImpl(
 				state->checkpointRetry = {};
 				if (repair) state->journalRetry = {};
 			} else {
-				state->snapshotRequired = state->snapshotRequired || needsRepair || snapshotWritten;
+				state->snapshotRequired = state->snapshotRequired || repair || snapshotWritten;
 				state->checkpointRetry.fail(_config.syncIntervalMS);
 			}
 			state->dirty = state->snapshotRequired || !state->pending.empty();
@@ -1620,8 +1585,8 @@ FreshResult Fresh::syncDirtyImpl(
 		FreshLock lock(*_mutex);
 		publishManifest = _manifestDirty && _manifestEpoch == manifestEpoch &&
 		    std::all_of(models.begin(), models.end(), [](const FreshModelSyncBatch &model) {
-			    return model.dropped ||
-			        std::static_pointer_cast<FreshModel::State>(model.state)->hasDurableBaseline;
+			    const auto state = std::static_pointer_cast<FreshModel::State>(model.state);
+				return model.dropped || state->quarantined || state->hasDurableBaseline;
 		    });
 	}
 	if (publishManifest) {
@@ -1634,7 +1599,7 @@ FreshResult Fresh::syncDirtyImpl(
 		report.expectedBytes = report.actualBytes = bytes;
 		result = checkPayloadSize(bytes, FreshMaxPersistedPayloadBytes, "manifest");
 		if (!result) return result;
-		result = checkFreeSpace(FreshSlotHeaderSize + bytes);
+		result = checkFreeSpace(2 * (FreshSlotHeaderSize + bytes));
 		if (!result) return result;
 		report.stage = FreshSyncStage::ManifestWrite;
 		result = writeManifest(manifest, bytes, &report);

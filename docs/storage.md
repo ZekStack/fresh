@@ -1,6 +1,6 @@
 # Storage
 
-Fresh 0.2.1 uses an object-based storage API. `FreshConfig` configures database behavior only; the storage backend configures mounting, filesystem options, media transport, pins, and bus ownership.
+Fresh uses an object-based storage API. `FreshConfig` configures database behavior only; the storage backend configures mounting, filesystem options, media transport, pins, and bus ownership.
 
 ## Initialization
 
@@ -8,7 +8,7 @@ The default overload creates and owns a default LittleFS backend:
 
 ```cpp
 Fresh db;
-FreshInitResult result = db.init("/fresh");
+FreshResult result = db.init("/fresh");
 ```
 
 Explicit storage is passed as an rvalue and becomes owned by Fresh:
@@ -21,7 +21,7 @@ storageConfig.partitionLabel = "spiffs";
 storageConfig.mountPath = "/littlefs";
 storageConfig.maxOpenFiles = 12;
 
-FreshInitResult result = db.init(
+FreshResult result = db.init(
     "/fresh",
     config,
     FreshLittleFSStorage(storageConfig)
@@ -32,14 +32,14 @@ A named backend must be moved:
 
 ```cpp
 FreshLittleFSStorage storage(storageConfig);
-FreshInitResult result = db.init(
+FreshResult result = db.init(
     "/fresh",
     config,
     std::move(storage)
 );
 ```
 
-Fresh mounts the backend during `init()`, uses it for database and application files, unmounts it during `deinit()`, and destroys it with the database. There is no borrowed-storage initialization mode in 0.2.1.
+Fresh mounts the backend during `init()`, uses it for database and application files, unmounts it during `deinit()`, and destroys it with the database. There is no borrowed-storage initialization mode.
 
 ## Application files
 
@@ -112,9 +112,20 @@ Physical VFS paths:
 
 Switching to SD, eMMC, or external SPI flash changes the physical mount point, not database or application paths.
 
-## LittleFS
+## Filesystem selection
 
-`FreshLittleFSStorage` uses ESP-IDF LittleFS directly through `esp_vfs_littlefs_register()`.
+| Medium | Config | Default | Other supported choice |
+| --- | --- | --- | --- |
+| Internal flash | `FreshInternalFlashConfig` | `FreshFileSystem::LittleFS` | `FreshFileSystem::FatFS` |
+| External SPI NOR | `FreshSPIFlashConfig` | `FreshFileSystem::FatFS` | `FreshFileSystem::LittleFS` |
+| SD over SPI or SDMMC | `FreshSDConfig` | `FreshFileSystem::FatFS` | None |
+| eMMC | `FreshEMMCConfig` | `FreshFileSystem::FatFS` | None |
+
+Set `config.fileSystem` before initialization. Selecting LittleFS for SD or eMMC returns `FreshStatus::UnsupportedOperation` before the bus or card is touched. Existing mounts keep their defaults. Changing the selector does not convert an existing filesystem. Back up the volume before changing formats.
+
+## Internal flash
+
+`FreshLittleFSStorage` and `FreshLittleFSConfig` remain available. The equivalent names `FreshInternalFlashStorage` and `FreshInternalFlashConfig` describe the medium for both filesystems. Both use an internal RAM sync-task stack.
 
 ```cpp
 FreshLittleFSConfig storageConfig;
@@ -129,6 +140,16 @@ db.init(
     FreshConfig(),
     FreshLittleFSStorage(storageConfig)
 );
+```
+
+For wear-levelled FatFS, select an internal partition with data subtype `fat` and its own label.
+
+```cpp
+FreshInternalFlashConfig storageConfig;
+storageConfig.fileSystem = FreshFileSystem::FatFS;
+storageConfig.partitionLabel = "storage";
+storageConfig.mountPath = "/storage";
+db.init("/fresh", FreshConfig(), FreshInternalFlashStorage(storageConfig));
 ```
 
 Fresh does not include or synchronize Arduino's global `LittleFS` object. Application files should use `db.storage()`.
@@ -242,14 +263,14 @@ Include the dedicated backend:
 #include <FreshSPIFlashStorage.h>
 ```
 
-`FreshSPIFlashStorage` uses ESP-IDF's external `esp_flash` driver, registers the selected flash range as a dynamic FAT data partition, and mounts FATFS through ESP-IDF wear levelling.
+Fresh attaches the SPI NOR chip with the ESP-IDF `esp_flash` driver and registers the selected range as a dynamic data partition. To use LittleFS on a new chip, set the selector explicitly.
 
 ```cpp
 FreshSPIFlashConfig storageConfig;
+storageConfig.fileSystem = FreshFileSystem::LittleFS;
 storageConfig.mountPath = "/flash";
 storageConfig.partitionLabel = "fresh-flash";
 storageConfig.maxOpenFiles = 16;
-storageConfig.allocationUnitSize = 4 * 1024;
 storageConfig.formatIfBlank = true;
 storageConfig.formatOnMountFailure = false;
 
@@ -268,7 +289,10 @@ db.init(
 );
 ```
 
-`Managed` initializes and releases the SPI bus. `External` attaches the flash device to a bus initialized by the application and never frees the bus. The flash device handle, dynamic partition, wear-levelling handle, and FATFS mount are owned by the Fresh backend in both modes.
+`Managed` initializes and releases the SPI bus. `External` attaches the flash device to a bus initialized by the application and never frees the bus. Fresh owns the device, partition and filesystem mount in both modes. It unmounts the filesystem before deregistering the partition and detaching the device.
+
+- LittleFS uses the registered `esp_partition_t` directly for mounting, capacity queries, formatting and teardown. It performs its own wear levelling. The component must support the partition APIs, as joltwallet LittleFS 1.23.4 does. Disable `CONFIG_LITTLEFS_MMAP_PARTITION` for external NOR. Fresh rejects this combination when memory mapping is enabled. Version 1.23.4 identifies mounted partitions by address, so concurrent LittleFS volumes on different chips need distinct offsets. Set `growOnMount` to expand a smaller LittleFS volume to the partition size.
+- To use FatFS, set `storageConfig.fileSystem = FreshFileSystem::FatFS`. ESP-IDF manages wear levelling and uses `allocationUnitSize` (4096 bytes by default) when formatting. Fresh checks for LittleFS superblock signatures before starting wear levelling unless formatting is authorized. This check cannot identify every damaged or unrelated filesystem. Use only a dedicated partition because ESP-IDF may initialize wear-levelling metadata during the mount attempt.
 
 The backend defaults to single-I/O fast reads and therefore only requires clock, MOSI, MISO, and a dedicated chip-select. Select native quad-I/O reads for a compatible flash chip:
 
@@ -284,9 +308,15 @@ ESP-IDF's external-flash driver negotiates flash capabilities, including Quad En
 
 `partitionOffset` and `partitionSize` select a sector-aligned region of the chip; a zero partition size uses the remainder of the detected device.
 
-`formatIfBlank` is a provisioning option. Before wear levelling is mounted, Fresh scans the complete configured raw partition and permits mount-time formatting only when every byte is erased (`0xFF`). `formatOnMountFailure` is broader and potentially destructive, so it remains disabled by default. Explicit `Fresh::format()` uses the ESP-IDF wear-levelled SPI-flash formatter.
+`formatIfBlank` is a provisioning option. With `formatOnMountFailure = false`, Fresh authorizes mount-time formatting only after verifying that every byte in the selected raw partition is erased (`0xFF`). A read error stops initialization. Both formatting flags default to false. Enabling `formatOnMountFailure` allows destructive recovery even on nonblank media.
+
+To reset an initialized volume, call `db.format()`. This recreates the selected filesystem, removes database and application files, verifies the remount and capacity, and starts an empty database. A filesystem format does not securely erase every raw flash block.
 
 External SPI flash is unconstrained for sync-task stack placement; applications may use PSRAM-backed task stacks when their platform supports them.
+
+### Flash driver tests
+
+With `ARDUINOJSON_DIR` pointing to the ArduinoJson 7.4.3 `src` directory, run `python3 test/host/test_flash_storage.py` from the repository root. This exercises the production flash drivers against simulated ESP-IDF calls, including a build with LittleFS memory mapping enabled. Test power loss, actual flash geometry and bus timing on the target board.
 
 ## Custom backends
 
@@ -308,6 +338,6 @@ After `deinit()`, another `MemoryStorage(volume)` can mount the same external vo
 
 ## Failure and removal behavior
 
-Fresh 0.2.1 fails closed when storage operations fail. Short writes, read failures, sync failures, close failures, capacity-query failures, and unavailable media are returned as `FreshResult` failures.
+Fresh fails closed when storage operations fail. Short writes, read failures, sync failures, close failures, capacity-query failures, and unavailable media are returned as `FreshResult` failures.
 
 Automatic removable-media remount and hot-swap recovery are not implemented. Applications should treat card removal while Fresh is active as a storage failure and perform a controlled shutdown or restart before reinitializing the backend.

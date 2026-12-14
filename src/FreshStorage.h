@@ -27,8 +27,14 @@ class FreshFileBackend;
 class FreshStorage;
 class FreshStorageAccess;
 
-enum class FreshStorageType : uint8_t {
+enum class FreshFileSystem : uint8_t {
 	LittleFS,
+	FatFS,
+};
+
+enum class FreshStorageType : uint8_t {
+	InternalFlash,
+	LittleFS = InternalFlash, // Backwards-compatible name for the original internal backend.
 	SD,
 	EMMC,
 	Custom,
@@ -76,7 +82,11 @@ struct FreshLittleFSConfig {
 	size_t maxOpenFiles = 10;
 	bool formatOnMountFailure = false;
 	bool growOnMount = true;
+	FreshFileSystem fileSystem = FreshFileSystem::LittleFS;
+	size_t allocationUnitSize = 4 * 1024;
 };
+
+using FreshInternalFlashConfig = FreshLittleFSConfig;
 
 struct FreshSDSPIConfig {
 #if defined(ESP32)
@@ -129,6 +139,7 @@ struct FreshSDConfig {
 	bool formatOnMountFailure = false;
 	FreshSDSPIConfig spi;
 	FreshSDMMCConfig sdmmc;
+	FreshFileSystem fileSystem = FreshFileSystem::FatFS;
 };
 
 struct FreshDirectoryEntry {

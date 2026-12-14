@@ -85,6 +85,12 @@ enum class FreshLoadStatus : uint8_t {
 	LoadedWithCorruptSnapshot,
 	LoadedWithCorruptJournal,
 	FailedToLoad,
+	Quarantined,
+};
+
+enum class FreshRecoveryPolicy : uint8_t {
+	Strict,
+	QuarantineFailedModels,
 };
 
 enum class FreshTaskStackConstraint : uint8_t {
@@ -110,6 +116,8 @@ struct FreshConfig {
 	size_t maxDocumentBytes = 16 * 1024;
 	size_t maxJournalRecordBytes = 32 * 1024;
 	size_t maxSnapshotBytes = 256 * 1024;
+	size_t maxJournalBytes = 1024 * 1024;
+	FreshRecoveryPolicy recoveryPolicy = FreshRecoveryPolicy::Strict;
 };
 
 struct FreshDeinitOptions {
@@ -161,6 +169,29 @@ struct FreshSyncReport {
 	size_t actualBytes = 0;
 	size_t limitBytes = 0;
 	bool attemptedWrite = false;
+};
+
+struct FreshRecoveryListing {
+	std::vector<FreshDirectoryEntry> entries;
+	size_t skippedEntries = 0;
+};
+
+// Offline, read-only access to an existing, caller-mounted VFS directory.
+// No mount, database startup, format, repair or garbage collection.
+// Keep the source offline and stable for the entire inspection/export.
+class FreshRecovery {
+  public:
+	explicit FreshRecovery(std::string mountedDatabasePath);
+	// Use "" for the database root and entry.path for each child.
+	FreshResult inspect(const std::string &directory, FreshRecoveryListing &listing) const;
+	FreshResult exportArtifact(const std::string &path, Print &output) const;
+	// Report independently valid records, including those after a bad frame.
+	// Candidates can be stale. The visitor must not modify the source.
+	FreshResult salvageSegment(const std::string &path,
+	                           const std::function<bool(size_t, const JsonDocument &)> &visitor) const;
+
+  private:
+	std::string _root;
 };
 
 using FreshInitResult = FreshResult;
@@ -676,6 +707,7 @@ class Fresh {
 	bool backupWriteByte(uint8_t byte);
 	void runBackupIfRequested();
 	bool isBackupCancelled();
+	bool hasQuarantinedModelsLocked() const;
 	FreshResult validateBackupOptionsLocked(const FreshBackupOptions &options) const;
 	FreshResult prepareBackupPlan(const FreshBackupOptions &options, FreshBackupPlan &plan) const;
 	void callBackupStart(FreshBackupInfo info);

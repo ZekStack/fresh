@@ -1,9 +1,8 @@
-# Segmented snapshots: follow-up design roadmap
+# Segmented snapshots
 
-This is a **future format migration**, not part of the backward-compatible
-persistence diagnostics change. Fresh v0.2.1 serializes every record in a model
-into one bounded checkpoint slot (256 KiB by default, 1 MiB absolute), so valid
-small documents can exceed the model checkpoint limit as a collection grows.
+Fresh 0.4.0-rc.1 implements the [segmented storage format](durable-storage.md).
+The original planning notes below describe the design goals and remaining
+hardware qualification. The new format requires an archive for migration.
 
 ## Goals
 

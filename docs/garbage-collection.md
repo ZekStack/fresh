@@ -22,8 +22,8 @@ best-effort garbage collection before starting the sync task.
 Startup collection:
 
 1. reads both manifest slots;
-2. selects the highest valid generation;
-3. builds the complete set of referenced storage IDs;
+2. skips collection if a slot is corrupt or model recovery was degraded;
+3. protects storage IDs referenced by either valid generation;
 4. scans the direct children of `<database root>/models`;
 5. removes only unreferenced Fresh storage directories.
 

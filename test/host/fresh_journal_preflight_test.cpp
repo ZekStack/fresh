@@ -407,7 +407,7 @@ void testFailedInitDiagnostics(const std::string &path) {
     const auto matchingCalls = FreshTestMatchingAllocationCount();
     FreshTestResetAllocationFailure();
     check(matchingCalls == 1, "journal allocation fault was not reached");
-    check(!failed && failed.status == FreshStatus::CorruptData,
+    check(!failed && failed.status == FreshStatus::OutOfMemory,
           "journal allocation failure did not fail init");
     check(failed.message.find("Items") != std::string::npos &&
           failed.message.find("journal [out of memory]") != std::string::npos,
@@ -756,6 +756,9 @@ void testJournalPageSync(const std::string &path) {
     ok(db.deinit(FreshDeinitOptions{.sync = false}), "close recovered page sync fixture");
 }
 
+#include "quarantine_cases.h"
+#include "journal_crash_cases.h"
+#include "segment_crash_cases.h"
 } // namespace
 
 int main(int argc, char **argv) {
@@ -779,6 +782,9 @@ int main(int argc, char **argv) {
         testTornJournalIsRepairedBeforeAppend((root / "torn-journal").string());
         testJournalPageSync((root / "page-sync").string());
         testFailedInitDiagnostics((root / "diagnostics").string());
+        testQuarantineCases((root / "quarantine").string());
+        testJournalCrashCases((root / "journal-crash").string());
+        testSegmentCrashCases((root / "segments").string());
         std::cout << "Fresh journal preflight host regression: PASS\n";
         return 0;
     } catch (const std::exception &error) {

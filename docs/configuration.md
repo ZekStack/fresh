@@ -46,7 +46,9 @@ FreshInitResult result = db.init(
 | `minFreeBytes` | `4096` | Free-space reserve kept after persistence writes. |
 | `maxDocumentBytes` | `16 KiB` | Maximum serialized document payload. |
 | `maxJournalRecordBytes` | `32 KiB` | Maximum serialized journal record. |
-| `maxSnapshotBytes` | `256 KiB` | Maximum serialized model snapshot. |
+| `maxSnapshotBytes` | `256 KiB` | Maximum aggregate document payload in a model checkpoint. |
+| `maxJournalBytes` | `1 MiB` | Per-model journal budget before requiring compaction. |
+| `recoveryPolicy` | `Strict` | Opt into `QuarantineFailedModels` for selective startup. |
 
 `FreshConfig` deliberately contains no filesystem type, partition label, mount path, SD pins, bus ownership, or formatting policy.
 

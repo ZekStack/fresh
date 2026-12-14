@@ -86,6 +86,9 @@ FreshResult Fresh::backupImport(Stream &input, const FreshRestoreOptions &option
 		if (_stopping || _lifecycle != Lifecycle::Running) {
 			return FreshResult::failure(FreshStatus::Busy, "database is stopping");
 		}
+		if (hasQuarantinedModelsLocked()) {
+			return FreshResult::failure(FreshStatus::CorruptData, "cannot restore with quarantined models");
+		}
 
 		for (const std::string &name : options.protectedModels) {
 			if (!FreshIsValidName(name.c_str())) {
