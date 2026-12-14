@@ -175,12 +175,26 @@ inline void testProtectedQuarantineRestore(const std::string &path) {
     ok(log, "create log");
     ok(zones, "create zones");
     createRecord(zones.model, "archived");
+    // Exercise staging a full configuration alongside the old registry.
+    FreshBackupOptions selection{{"Zones"}};
+    for (size_t i = 0; i < 23; ++i) {
+        const auto name = "Config" + std::to_string(i);
+        auto model = db.createModel(name.c_str());
+        ok(model, "create configuration model");
+        selection.modelNames.push_back(name);
+        for (size_t row = 0; row < (i < 12 ? 8u : 7u); ++row) {
+            createRecord(model.model, "item" + std::to_string(row), 256);
+        }
+    }
     ok(db.forceSync(), "persist log baseline");
     JsonDocument message;
     message["event"] = "preserve this journal";
     ok(log.model.append(message), "append log");
     ok(db.flush(), "persist log journal");
-    const auto selected = captureSelectedBackup(db, FreshBackupOptions{{"Zones"}});
+    const auto selected = captureSelectedBackup(db, selection);
+    FreshBackupMetadata metadata;
+    ok(db.inspectBackup(selected.data(), selected.size(), metadata), "inspect selected backup");
+    check(metadata.modelCount == 24 && metadata.recordCount == 174, "unexpected selected backup size");
     const auto collision = captureSelectedBackup(db, FreshBackupOptions{{"Zones", logName}});
     createRecord(zones.model, "local");
     ok(db.flush(), "persist later change");
@@ -242,6 +256,7 @@ inline void testProtectedQuarantineRestore(const std::string &path) {
     open();
     verify();
     ok(db.model("Zones").findById("archived"), "archive data missing after reopen");
+    ok(db.model("Config22").findById("item6"), "configuration data missing after reopen");
     check(db.model("Zones").findById("local").status == FreshStatus::DocumentNotFound,
           "restore kept superseded local data");
 
