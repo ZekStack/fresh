@@ -1626,7 +1626,20 @@ FreshResult Fresh::syncDirtyImpl(
 			FreshLock lock(*_mutex);
 			if (result) {
 				auto found = _models.find(model.name);
-				if (found != _models.end() && found->second == state) _models.erase(found);
+				if (found != _models.end() && found->second == state) {
+					if (state->quarantined) {
+						auto &loads = _diagnostics.modelLoads;
+						auto load = std::find_if(loads.begin(), loads.end(), [&](const FreshModelLoadInfo &info) {
+							return info.status == FreshLoadStatus::Quarantined &&
+							    info.modelName == model.name && info.storageId == model.storageId;
+						});
+						if (load != loads.end()) {
+							loads.erase(load);
+							if (_diagnostics.degradedModelCount) --_diagnostics.degradedModelCount;
+						}
+					}
+					_models.erase(found);
+				}
 			} else {
 				state->journalRetry.fail(_config.syncIntervalMS);
 			}

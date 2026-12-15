@@ -559,6 +559,9 @@ class Fresh {
 	FreshModelResult createModel(const char *modelName);
 	FreshModelResult createModel(const char *modelName, FreshModelType type);
 	FreshResult dropModel(const char *modelName);
+	// Stage removal of a quarantined model only. As with dropModel, sync
+	// publishes the manifest before cleanup and releases the name for reuse.
+	FreshResult discardQuarantinedModel(const char *modelName);
 	FreshResult dropModels(std::initializer_list<const char *> modelNames);
 	FreshResult dropAllModels();
 	FreshResult renameModel(const char *oldName, const char *newName);
@@ -707,6 +710,7 @@ class Fresh {
 	bool backupWriteByte(uint8_t byte);
 	void runBackupIfRequested();
 	bool isBackupCancelled();
+	FreshResult stageDrop(const char *modelName, bool quarantineOnly);
 	bool hasQuarantinedModelsLocked() const;
 	FreshResult validateBackupOptionsLocked(const FreshBackupOptions &options) const;
 	FreshResult prepareBackupPlan(const FreshBackupOptions &options, FreshBackupPlan &plan) const;
