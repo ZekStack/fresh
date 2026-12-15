@@ -1,6 +1,6 @@
 # Fresh
 
-> Current release target: **v0.4.0-rc.1**; Strata dependency pinned to **v0.1.4**.
+> Current release target: **v0.4.0-rc.2**; Strata dependency pinned to **v0.1.4**.
 
 **Breaking storage format.** Export existing data with the old firmware before provisioning a fresh volume. See [durability and recovery](docs/durable-storage.md).
 
@@ -271,13 +271,13 @@ Regression sketches are compiled in CI but require manual execution on hardware.
 | Persistence encoding | ArduinoJson MessagePack |
 | PSRAM | Used for eligible internal allocations when available |
 | Exceptions | Not used by the Fresh API |
-| Status | `0.4.0-rc.1` |
+| Status | `0.4.0-rc.2` |
 
 ## Limitations
 
 Fresh is not intended for large datasets, high-frequency telemetry, SQL-style queries, multi-device concurrency, or data that must be durable after every public mutation.
 
-Automatic SD hot-swap recovery, automatic remount, and multiple simultaneously managed volumes are outside the scope of v0.4.0-rc.1.
+Automatic SD hot-swap recovery, automatic remount, and multiple simultaneously managed volumes are outside the scope of v0.4.0-rc.2.
 
 ## License
 
