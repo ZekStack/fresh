@@ -3,6 +3,7 @@
 #include "Fresh.h"
 #include "FreshFile.h"
 #include "internal/FreshFileState.h"
+#include "internal/FreshInternal.h"
 #include "internal/FreshStorageAccessState.h"
 #include "internal/FreshStorageContext.h"
 #include "internal/FreshVFSFile.h"
@@ -18,6 +19,20 @@
 namespace {
 
 constexpr size_t FreshMaxLogicalPathLength = 384;
+
+std::string FreshFormatStorageErrno(const char *message, int err) {
+	std::string out = message != nullptr ? message : "storage operation failed";
+	if (err != 0) {
+		out += " (errno=";
+		out += std::to_string(err);
+		if (const char *detail = strerror(err); detail != nullptr && *detail != '\0') {
+			out += ": ";
+			out += detail;
+		}
+		out += ")";
+	}
+	return out;
+}
 
 void FreshDecrementCounter(std::atomic<size_t> &counter) {
 	size_t current = counter.load();
@@ -485,8 +500,12 @@ FreshResult FreshStorage::existsBackend(const char *logicalPath, bool &result) c
 		result = true;
 		return FreshResult::success("storage path exists");
 	}
-	if (errno == ENOENT) return FreshResult::success("storage path does not exist");
-	return FreshResult::failure(FreshStatus::FileSystemError, "failed to inspect storage path");
+	const int err = errno;
+	if (err == ENOENT) return FreshResult::success("storage path does not exist");
+	return FreshResult::failure(
+	    FreshStatus::FileSystemError,
+	    FreshFormatStorageErrno("failed to inspect storage path", err).c_str()
+	);
 }
 
 FreshResult FreshStorage::createDirectoryBackend(const char *logicalPath) {
@@ -496,13 +515,17 @@ FreshResult FreshStorage::createDirectoryBackend(const char *logicalPath) {
 	if (mkdir(resolved.c_str(), 0755) == 0) {
 		return FreshResult::success("storage directory created");
 	}
-	if (errno == EEXIST) {
+	const int err = errno;
+	if (err == EEXIST) {
 		struct stat status {};
 		if (stat(resolved.c_str(), &status) == 0 && S_ISDIR(status.st_mode)) {
 			return FreshResult::success("storage directory already exists");
 		}
 	}
-	return FreshResult::failure(FreshStatus::FileSystemError, "failed to create storage directory");
+	return FreshResult::failure(
+	    FreshStatus::FileSystemError,
+	    FreshFormatStorageErrno("failed to create storage directory", err).c_str()
+	);
 }
 
 FreshResult FreshStorage::removeFileBackend(const char *logicalPath) {
@@ -512,7 +535,11 @@ FreshResult FreshStorage::removeFileBackend(const char *logicalPath) {
 	if (unlink(resolved.c_str()) == 0 || errno == ENOENT) {
 		return FreshResult::success("storage file removed");
 	}
-	return FreshResult::failure(FreshStatus::FileSystemError, "failed to remove storage file");
+	const int err = errno;
+	return FreshResult::failure(
+	    FreshStatus::FileSystemError,
+	    FreshFormatStorageErrno("failed to remove storage file", err).c_str()
+	);
 }
 
 FreshResult FreshStorage::removeDirectoryBackend(const char *logicalPath) {
@@ -522,7 +549,11 @@ FreshResult FreshStorage::removeDirectoryBackend(const char *logicalPath) {
 	if (rmdir(resolved.c_str()) == 0 || errno == ENOENT) {
 		return FreshResult::success("storage directory removed");
 	}
-	return FreshResult::failure(FreshStatus::FileSystemError, "failed to remove storage directory");
+	const int err = errno;
+	return FreshResult::failure(
+	    FreshStatus::FileSystemError,
+	    FreshFormatStorageErrno("failed to remove storage directory", err).c_str()
+	);
 }
 
 FreshResult FreshStorage::listDirectoryBackend(
@@ -535,7 +566,11 @@ FreshResult FreshStorage::listDirectoryBackend(
 	if (!pathResult) return pathResult;
 	DIR *directory = opendir(resolved.c_str());
 	if (directory == nullptr) {
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to open storage directory");
+		const int err = errno;
+		return FreshResult::failure(
+		    FreshStatus::FileSystemError,
+		    FreshFormatStorageErrno("failed to open storage directory", err).c_str()
+		);
 	}
 
 	errno = 0;
@@ -546,9 +581,13 @@ FreshResult FreshStorage::listDirectoryBackend(
 		childPath += entry->d_name;
 		struct stat status {};
 		if (stat(childPath.c_str(), &status) != 0) {
+			const int err = errno;
 			closedir(directory);
 			entries.clear();
-			return FreshResult::failure(FreshStatus::FileSystemError, "failed to inspect directory entry");
+			return FreshResult::failure(
+			    FreshStatus::FileSystemError,
+			    FreshFormatStorageErrno("failed to inspect directory entry", err).c_str()
+			);
 		}
 		FreshDirectoryEntry item;
 		item.name = entry->d_name;
@@ -558,11 +597,63 @@ FreshResult FreshStorage::listDirectoryBackend(
 	}
 	const int readError = errno;
 	const int closeError = closedir(directory);
+	const int closeErrno = closeError != 0 ? errno : 0;
 	if (readError != 0 || closeError != 0) {
 		entries.clear();
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to read storage directory");
+		return FreshResult::failure(
+		    FreshStatus::FileSystemError,
+		    FreshFormatStorageErrno("failed to read storage directory", readError != 0 ? readError : closeErrno).c_str()
+		);
 	}
 	return FreshResult::success("storage directory listed", entries.size());
+}
+
+FreshResult FreshRemoveDirectoryTree(FreshStorage &storage, const std::string &path) {
+	bool exists = false;
+	FreshResult existsResult = storage.exists(path.c_str(), exists);
+	if (!existsResult) return existsResult;
+	if (!exists) return FreshResult::success("storage directory removed");
+
+	struct PendingDirectory {
+		std::string path;
+		bool listed = false;
+	};
+	constexpr size_t MaxPendingDirectories = 128;
+	std::vector<PendingDirectory> stack;
+	stack.push_back({path, false});
+
+	while (!stack.empty()) {
+		if (!stack.back().listed) {
+			stack.back().listed = true;
+			const std::string currentPath = stack.back().path;
+			std::vector<FreshDirectoryEntry> children;
+			FreshResult listed = storage.listDirectory(currentPath.c_str(), children);
+			if (!listed) return listed;
+
+			for (const FreshDirectoryEntry &child : children) {
+				const std::string childPath = FreshJoinPath(currentPath, child.name);
+				if (child.isDirectory) {
+					if (stack.size() >= MaxPendingDirectories) {
+						return FreshResult::failure(
+						    FreshStatus::FileSystemError,
+						    "storage directory tree exceeds cleanup limit"
+						);
+					}
+					stack.push_back({childPath, false});
+				} else {
+					FreshResult removed = storage.removeFile(childPath.c_str());
+					if (!removed) return removed;
+				}
+			}
+			continue;
+		}
+
+		const std::string dirPath = std::move(stack.back().path);
+		stack.pop_back();
+		FreshResult removed = storage.removeDirectory(dirPath.c_str());
+		if (!removed) return removed;
+	}
+	return FreshResult::success("storage directory removed");
 }
 
 FreshResult FreshStorage::readInfo(FreshStorageInfo &result) const {

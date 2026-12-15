@@ -102,18 +102,9 @@ std::string FreshRestoreDurableSlotPath(
 	return FreshJoinPath(basePath, name);
 }
 
-std::string FreshRestoreSnapshotSlotPath(const std::string &modelPath, char slot) {
-	return FreshRestoreDurableSlotPath(modelPath, FreshSnapshotFile, slot);
-}
-
 bool FreshRemoveRestoreStorage(const std::string &modelPath) {
-	FreshFS.remove(FreshJoinPath(modelPath, FreshJournalFile).c_str());
-	FreshFS.remove(FreshRestoreSnapshotSlotPath(modelPath, 'a').c_str());
-	FreshFS.remove(FreshRestoreSnapshotSlotPath(modelPath, 'b').c_str());
-	bool exists = false;
-	FreshResult existsResult = FreshFS.exists(modelPath.c_str(), exists);
-	if (!existsResult) return false;
-	return !exists || (FreshSegments::collect(modelPath, JsonDocument(&FreshJsonAllocator())) && FreshFS.rmdir(modelPath.c_str()));
+	FreshStorage *storage = FreshCurrentStorage();
+	return storage != nullptr && static_cast<bool>(FreshRemoveDirectoryTree(*storage, modelPath));
 }
 
 FreshResult FreshValidateRestoreManifest(const JsonDocument &manifest) {
