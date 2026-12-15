@@ -1198,6 +1198,14 @@ FreshModelResult Fresh::createModel(const char *modelName, FreshModelType type) 
 }
 
 FreshResult Fresh::dropModel(const char *modelName) {
+	return stageDrop(modelName, false);
+}
+
+FreshResult Fresh::discardQuarantinedModel(const char *modelName) {
+	return stageDrop(modelName, true);
+}
+
+FreshResult Fresh::stageDrop(const char *modelName, bool quarantineOnly) {
 	if (!FreshIsValidName(modelName)) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "invalid model name");
 	}
@@ -1213,7 +1221,10 @@ FreshResult Fresh::dropModel(const char *modelName) {
 		}
 		auto found = _models.find(modelName);
 		if (found == _models.end()) return FreshResult::failure(FreshStatus::ModelNotFound, "model not found");
-		if (found->second->quarantined) {
+		if (quarantineOnly && !found->second->quarantined) {
+			return FreshResult::failure(FreshStatus::InvalidArgument, "model is not quarantined");
+		}
+		if (!quarantineOnly && found->second->quarantined) {
 			return FreshResult::failure(FreshStatus::CorruptData, "model is quarantined");
 		}
 		if (found->second->dropped) return FreshResult::failure(FreshStatus::InvalidModel, "model was dropped");

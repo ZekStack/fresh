@@ -159,6 +159,22 @@ inline void testQuarantineCases(const std::string &path) {
     ok(db.init("/db", config, std::make_unique<HostStorage>(path)), "reopen after degraded sync");
     check(!db.createModel("Lost") && db.model("Added") && db.model("Healthy").findById("after"),
           "manifest lost quarantine or healthy changes");
+    check(!db.discardQuarantinedModel("Healthy") && !db.discardQuarantinedModel("Missing"),
+          "discard accepted a healthy or missing model");
+    ok(db.discardQuarantinedModel("Lost"), "stage explicit discard");
+    check(!db.createModel("Lost"), "name reused before publication");
+    ok(db.deinit({.sync = false}), "interrupt before discard publication");
+    ok(db.init("/db", config, std::make_unique<HostStorage>(path)), "reopen interrupted discard");
+    ok(db.discardQuarantinedModel("Lost"), "retry explicit discard");
+    ok(db.forceSync(), "publish discard");
+    for (const auto &info : db.diagnostics().modelLoads)
+        check(info.modelName != "Lost", "discard left stale quarantine diagnostics");
+    check(db.createModel("Lost").result && db.model("Healthy").findById("after"),
+          "discard failed to release name or damaged healthy model");
+    ok(db.forceSync(), "publish replacement");
+    ok(db.deinit(), "close replacement");
+    ok(db.init("/db", config, std::make_unique<HostStorage>(path)), "reopen replacement");
+    check(db.model("Lost") && db.model("Healthy").findById("after"), "discard did not survive reboot");
     ok(db.deinit({.sync = false}), "close quarantine test");
 }
 

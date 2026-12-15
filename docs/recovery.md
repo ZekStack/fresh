@@ -40,6 +40,14 @@ cannot reuse or remove it. Sync can persist changes to healthy models while
 leaving the quarantined files untouched. Fresh skips startup garbage collection
 when a model loads in a degraded state. Quarantine is reevaluated on each open.
 
+When the owner explicitly considers a quarantined model disposable, call
+`discardQuarantinedModel(name)`. Healthy and missing names are rejected.
+This stages a destructive drop. Normal sync publishes the manifest before
+deleting files. For immediate recreation during maintenance, check the result
+of `forceSync()` and then check creation. A failure can leave cleanup pending.
+Before publication a restart can rediscover the quarantine. After publication
+the discarded data is no longer part of the database. Do not delete files by hand.
+
 Full backups and selections containing a quarantined model fail. To save the
 available data, pass an explicit, **nonempty** list of healthy model names to
 `estimateBackup()` and `startBackup()`. Label that archive as partial. An empty
