@@ -178,6 +178,160 @@ inline void testQuarantineCases(const std::string &path) {
     ok(db.deinit({.sync = false}), "close quarantine test");
 }
 
+inline void testQuarantineDiscardCleanup(const std::string &path) {
+    namespace fs = std::filesystem;
+    const auto findStorageId = [](const Fresh &db, const char *name) -> std::string {
+        for (const auto &load : db.diagnostics().modelLoads) {
+            if (load.modelName == name) return load.storageId;
+        }
+        return {};
+    };
+
+    // 1. Recursive removal clears unexpected files and subdirectories inside a
+    //    quarantined model directory.
+    {
+        const std::string root = (fs::path(path) / "stray-files").string();
+        Fresh db;
+        auto config = testConfig();
+        config.recoveryPolicy = FreshRecoveryPolicy::QuarantineFailedModels;
+        ok(db.init("/db", config, std::make_unique<HostStorage>(root)), "init stray-files fixture");
+        ok(db.createModel("LogRecentV1_0", FreshModelType::Stream), "create log model");
+        auto healthy = db.createModel("Healthy");
+        ok(healthy, "create healthy model");
+        createRecord(healthy.model, "keep");
+        ok(db.forceSync(), "persist stray-files fixture");
+        ok(db.deinit({.sync = false}), "close stray-files fixture");
+
+        ok(db.init("/db", config, std::make_unique<HostStorage>(root)), "reopen to read storage id");
+        const std::string logId = findStorageId(db, "LogRecentV1_0");
+        check(!logId.empty(), "missing LogRecentV1_0 storage id");
+        ok(db.deinit({.sync = false}), "close before injecting stray files");
+
+        const fs::path modelDir = fs::path(root) / "db" / "models" / logId;
+        fs::remove(modelDir / "snapshot.a.msgpack");
+        fs::remove(modelDir / "snapshot.b.msgpack");
+        std::ofstream(modelDir / "stray.tmp", std::ios::binary) << "leftover";
+        fs::create_directories(modelDir / "extra");
+        std::ofstream(modelDir / "extra" / "nested.bin", std::ios::binary) << "nested";
+
+        ok(db.init("/db", config, std::make_unique<HostStorage>(root)), "reopen quarantined stray-files");
+        // Verify VFS backend surfaces errno when removing a non-empty directory directly.
+        {
+            const fs::path nonEmpty = fs::path(root) / "nonempty";
+            fs::create_directories(nonEmpty);
+            std::ofstream(nonEmpty / "child.bin", std::ios::binary) << "data";
+            const FreshResult directRmdir = db.storage().removeDirectory("/nonempty");
+            check(!directRmdir && directRmdir.status == FreshStatus::FileSystemError &&
+                  directRmdir.message.find("errno=") != std::string::npos,
+                  "expected errno detail from removeDirectoryBackend: " + directRmdir.message);
+            fs::remove_all(nonEmpty);
+        }
+        bool quarantined = false;
+        for (const auto &load : db.diagnostics().modelLoads) {
+            if (load.modelName == "LogRecentV1_0" && load.status == FreshLoadStatus::Quarantined &&
+                load.message == "snapshot not found") {
+                quarantined = true;
+            }
+        }
+        check(quarantined, "expected LogRecentV1_0 quarantined with snapshot not found");
+        ok(db.discardQuarantinedModel("LogRecentV1_0"), "stage discard with stray files");
+        ok(db.forceSync(), "forceSync should recursively remove stray files and subdirs");
+        check(!fs::exists(modelDir), "quarantined model directory was not removed");
+        check(db.diagnostics().degradedModelCount == 0, "degradedModelCount not cleared");
+        for (const auto &load : db.diagnostics().modelLoads) {
+            check(load.modelName != "LogRecentV1_0", "stale quarantine diagnostic remained");
+        }
+        ok(db.createModel("LogRecentV1_0", FreshModelType::Stream), "recreate discarded log model");
+        ok(db.model("Healthy").findById("keep"), "healthy model damaged");
+        ok(db.forceSync(), "persist recreated log model");
+        ok(db.deinit({.sync = false}), "close stray-files test");
+    }
+
+    // 2. If removing the old directory fails after both manifest slots are
+    //    published, Fresh reports the exact cleanup error, releases the model
+    //    name and quarantine diagnostic, and leaves the old dir for GC.
+    {
+        class FailingRmdirStorage final : public HostStorage {
+          public:
+            FailingRmdirStorage(const std::string &root, std::string blockedDir)
+                : HostStorage(root), _blockedDir(std::move(blockedDir)) {}
+          protected:
+            FreshResult removeDirectoryBackend(const char *logicalPath) override {
+                if (logicalPath != nullptr && _blockedDir == logicalPath) {
+                    return FreshResult::failure(
+                        FreshStatus::FileSystemError,
+                        "failed to remove storage directory (errno=5: Input/output error)"
+                    );
+                }
+                return HostStorage::removeDirectoryBackend(logicalPath);
+            }
+          private:
+            std::string _blockedDir;
+        };
+
+        const std::string root = (fs::path(path) / "unremovable-dir").string();
+        Fresh db;
+        auto config = testConfig();
+        config.recoveryPolicy = FreshRecoveryPolicy::QuarantineFailedModels;
+        ok(db.init("/db", config, std::make_unique<HostStorage>(root)), "init unremovable fixture");
+        ok(db.createModel("LogRecentV1_0", FreshModelType::Stream), "create log model");
+        ok(db.forceSync(), "persist unremovable fixture");
+        ok(db.deinit({.sync = false}), "close unremovable fixture");
+
+        ok(db.init("/db", config, std::make_unique<HostStorage>(root)), "reopen to read storage id");
+        const std::string oldId = findStorageId(db, "LogRecentV1_0");
+        check(!oldId.empty(), "missing old LogRecentV1_0 storage id");
+        ok(db.deinit({.sync = false}), "close before breaking snapshots");
+
+        const fs::path oldDir = fs::path(root) / "db" / "models" / oldId;
+        fs::remove(oldDir / "snapshot.a.msgpack");
+        fs::remove(oldDir / "snapshot.b.msgpack");
+
+        FreshSyncReport failedReport;
+        bool sawFailure = false;
+        db.onSyncDetailed([&](const FreshSyncReport &report) {
+            if (report.status != FreshStatus::Ok) {
+                sawFailure = true;
+                failedReport = report;
+            }
+        });
+
+        ok(db.init("/db", config,
+                   std::make_unique<FailingRmdirStorage>(root, "/db/models/" + oldId)),
+           "reopen with blocked rmdir");
+        ok(db.discardQuarantinedModel("LogRecentV1_0"), "stage discard with blocked rmdir");
+        const FreshResult syncResult = db.forceSync();
+        check(!syncResult && syncResult.status == FreshStatus::FileSystemError,
+              "expected forceSync to report cleanup failure");
+        check(sawFailure && failedReport.stage == FreshSyncStage::Cleanup &&
+              failedReport.modelName == "LogRecentV1_0" &&
+              failedReport.message.find("errno=5") != std::string::npos,
+              "expected cleanup error with errno detail, got: " + failedReport.message);
+        check(db.diagnostics().degradedModelCount == 0,
+              "quarantine count not cleared after manifest publication");
+        for (const auto &load : db.diagnostics().modelLoads) {
+            check(load.modelName != "LogRecentV1_0",
+                  "quarantine diagnostic remained after manifest publication");
+        }
+        // Recreating immediately must succeed under a distinct storage ID.
+        ok(db.createModel("LogRecentV1_0", FreshModelType::Stream),
+           "failed to recreate model after manifest-published discard");
+        ok(db.forceSync(), "subsequent sync must succeed without infinite cleanup loop");
+        ok(db.deinit({.sync = false}), "close after recreation");
+
+        // Reopen with normal storage: replacement loads cleanly and startup GC
+        // reclaims the orphaned old directory.
+        ok(db.init("/db", config, std::make_unique<HostStorage>(root)), "reopen for GC");
+        check(db.model("LogRecentV1_0") && db.diagnostics().degradedModelCount == 0,
+              "replacement model did not survive reboot");
+        const std::string newId = findStorageId(db, "LogRecentV1_0");
+        check(!newId.empty() && newId != oldId, "replacement reused orphaned storage ID");
+        check(!fs::exists(oldDir) && db.diagnostics().garbageCollection.result.removedDirectories >= 1,
+              "startup GC did not reclaim orphaned directory");
+        ok(db.deinit({.sync = false}), "close unremovable-dir test");
+    }
+}
+
 inline void testProtectedQuarantineRestore(const std::string &path) {
     namespace fs = std::filesystem;
     Fresh db;

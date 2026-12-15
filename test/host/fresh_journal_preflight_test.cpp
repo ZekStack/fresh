@@ -19,7 +19,7 @@
 
 namespace {
 
-class HostStorage final : public FreshStorage {
+class HostStorage : public FreshStorage {
   public:
     explicit HostStorage(const std::string &path)
         : FreshStorage(FreshStorageType::Custom, path.c_str(), 32) {
@@ -785,6 +785,7 @@ int main(int argc, char **argv) {
         testJournalPageSync((root / "page-sync").string());
         testFailedInitDiagnostics((root / "diagnostics").string());
         testQuarantineCases((root / "quarantine").string());
+        testQuarantineDiscardCleanup((root / "quarantine-cleanup").string());
         testProtectedQuarantineRestore((root / "log-restore").string());
         testJournalCrashCases((root / "journal-crash").string());
         testSegmentCrashCases((root / "segments").string());

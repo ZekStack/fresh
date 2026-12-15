@@ -42,11 +42,14 @@ when a model loads in a degraded state. Quarantine is reevaluated on each open.
 
 When the owner explicitly considers a quarantined model disposable, call
 `discardQuarantinedModel(name)`. Healthy and missing names are rejected.
-This stages a destructive drop. Normal sync publishes the manifest before
-deleting files. For immediate recreation during maintenance, check the result
-of `forceSync()` and then check creation. A failure can leave cleanup pending.
-Before publication a restart can rediscover the quarantine. After publication
-the discarded data is no longer part of the database. Do not delete files by hand.
+This stages a destructive drop. Normal sync publishes both manifest slots before
+deleting the model directory tree. For immediate recreation during maintenance,
+run `forceSync()`, check `diagnostics().modelLoads` and then create the
+replacement model. Before publication a restart can rediscover the quarantine.
+After publication the discarded model is no longer part of the database and its
+name is released even if removing the old directory fails (leaving any
+unremoved directory as an orphan for garbage collection). Do not delete files by
+hand.
 
 Full backups and selections containing a quarantined model fail. To save the
 available data, pass an explicit, **nonempty** list of healthy model names to

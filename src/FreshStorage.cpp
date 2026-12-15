@@ -635,21 +635,14 @@ FreshModelSyncResult FreshWriteJournalPage(
 FreshModelSyncResult FreshDeleteModelBatch(const FreshModelSyncBatch &batch, FreshSyncReport &report) {
 	FreshModelSyncResult result;
 	report.attemptedWrite = true;
-	FreshFS.remove(batch.journalPath.c_str());
-	FreshFS.remove(FreshSlotPath(batch.path, FreshSnapshotFile, 'a').c_str());
-	FreshFS.remove(FreshSlotPath(batch.path, FreshSnapshotFile, 'b').c_str());
-	bool directoryExists = false;
-	FreshResult existsResult = FreshFS.exists(batch.path.c_str(), directoryExists);
-	if (!existsResult) {
-		result.result = existsResult;
+	FreshStorage *storage = FreshCurrentStorage();
+	if (storage == nullptr) {
+		result.result = FreshResult::failure(FreshStatus::StorageUnavailable, "storage is unavailable");
 		return result;
 	}
-	if (directoryExists) {
-		result.result = FreshSegments::collect(batch.path, JsonDocument(&FreshJsonAllocator()));
-		if (!result.result) return result;
-	}
-	if (directoryExists && !FreshFS.rmdir(batch.path.c_str())) {
-		result.result = FreshResult::failure(FreshStatus::FileSystemError, "failed to remove model directory");
+	FreshResult removed = FreshRemoveDirectoryTree(*storage, batch.path);
+	if (!removed) {
+		result.result = removed;
 		return result;
 	}
 	result.dropped = true;
@@ -1624,24 +1617,23 @@ FreshResult Fresh::syncDirtyImpl(
 		    ? FreshResult::success() : FreshDeleteModelBatch(cleanup, report).result;
 		{
 			FreshLock lock(*_mutex);
-			if (result) {
-				auto found = _models.find(model.name);
-				if (found != _models.end() && found->second == state) {
-					if (state->quarantined) {
-						auto &loads = _diagnostics.modelLoads;
-						auto load = std::find_if(loads.begin(), loads.end(), [&](const FreshModelLoadInfo &info) {
-							return info.status == FreshLoadStatus::Quarantined &&
-							    info.modelName == model.name && info.storageId == model.storageId;
-						});
-						if (load != loads.end()) {
-							loads.erase(load);
-							if (_diagnostics.degradedModelCount) --_diagnostics.degradedModelCount;
-						}
+			// Both manifest slots have already been published without this model.
+			// Release its name and quarantine state even if removing the old
+			// directory fails; any leftover directory remains an orphan for GC.
+			auto found = _models.find(model.name);
+			if (found != _models.end() && found->second == state) {
+				if (state->quarantined) {
+					auto &loads = _diagnostics.modelLoads;
+					auto load = std::find_if(loads.begin(), loads.end(), [&](const FreshModelLoadInfo &info) {
+						return info.status == FreshLoadStatus::Quarantined &&
+						    info.modelName == model.name && info.storageId == model.storageId;
+					});
+					if (load != loads.end()) {
+						loads.erase(load);
+						if (_diagnostics.degradedModelCount) --_diagnostics.degradedModelCount;
 					}
-					_models.erase(found);
 				}
-			} else {
-				state->journalRetry.fail(_config.syncIntervalMS);
+				_models.erase(found);
 			}
 		}
 		rememberFailure(result);

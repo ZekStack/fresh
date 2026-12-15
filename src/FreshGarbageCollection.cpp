@@ -190,20 +190,7 @@ bool FreshRemoveGarbageCollectionTree(
     FreshStorage &storage,
     const std::string &path
 ) {
-	std::vector<FreshDirectoryEntry> children;
-	FreshResult listed = storage.listDirectory(path.c_str(), children);
-	if (!listed) return false;
-
-	for (const FreshDirectoryEntry &child : children) {
-		const std::string childPath = FreshJoinPath(path, child.name);
-		if (child.isDirectory) {
-			if (!FreshRemoveGarbageCollectionTree(storage, childPath)) return false;
-		} else {
-			FreshResult removed = storage.removeFile(childPath.c_str());
-			if (!removed) return false;
-		}
-	}
-	return static_cast<bool>(storage.removeDirectory(path.c_str()));
+	return static_cast<bool>(FreshRemoveDirectoryTree(storage, path));
 }
 
 #if defined(FRESH_TESTING)

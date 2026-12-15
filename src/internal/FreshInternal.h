@@ -384,3 +384,4 @@ inline FreshResult FreshCopyJson(
 FreshResult FreshMergePatch(JsonDocument &target, const JsonDocument &patch);
 FreshResult FreshValidateJsonDocument(const JsonDocument &document, const char *label);
 FreshResult FreshNextRevision(uint64_t current, uint64_t &next, const char *label);
+FreshResult FreshRemoveDirectoryTree(FreshStorage &storage, const std::string &path);
