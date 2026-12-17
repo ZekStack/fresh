@@ -811,6 +811,8 @@ FreshResult Fresh::readManifest() {
 	std::set<std::string> storageIds;
 	size_t failedCount = 0;
 	size_t firstFailedIndex = 0;
+	const bool recoverJournalIO =
+	    _config.recoveryPolicy == FreshRecoveryPolicy::QuarantineFailedModelsAndUnreadableJournals;
 	for (JsonObjectConst modelObject : modelsArray) {
 		const char *name = modelObject["name"] | "";
 		const char *storageId = modelObject["storageId"] | "";
@@ -822,20 +824,34 @@ FreshResult Fresh::readManifest() {
 		if (_models.find(name) != _models.end() || !storageIds.insert(storageId).second) {
 			return FreshResult::failure(FreshStatus::CorruptData, "manifest contains duplicate model metadata");
 		}
-		auto state = std::make_shared<FreshModel::State>(_config.memory.allocation);
-		state->name = name;
-		state->storageId = storageId;
-		state->type = FreshModelTypeFromString(type);
-		_models[state->name] = state;
 		FreshModelLoadInfo info;
-		info.modelName = state->name;
-		info.modelType = state->type;
-		info.storageId = state->storageId;
-		FreshResult loadResult = loadModel(state, info);
+		std::shared_ptr<FreshModel::State> state;
+		const uint64_t nextSequence = _nextPendingSequence;
+		const auto load = [&] {
+			state = std::make_shared<FreshModel::State>(_config.memory.allocation);
+			state->name = name;
+			state->storageId = storageId;
+			state->type = FreshModelTypeFromString(type);
+			info.modelName = name;
+			info.modelType = state->type;
+			info.storageId = storageId;
+			return loadModel(state, info);
+		};
+		const auto unreadableJournal = [&] {
+			return info.snapshotStatus == FreshStatus::Ok && info.journalStatus == FreshStatus::FileSystemError;
+		};
+		FreshResult loadResult = load();
+		if (recoverJournalIO && unreadableJournal()) {
+			// A failed replay can have applied earlier committed pages. Retry on
+			// a fresh state so stream entries and counters are restored only once.
+			state.reset();
+			_nextPendingSequence = nextSequence;
+			loadResult = load();
+		}
 		FreshLoadStatus loadStatus = loadResult ? FreshLoadStatusFromResult(loadResult)
 		                                        : FreshLoadStatus::FailedToLoad;
-		if (!loadResult && loadResult.status == FreshStatus::CorruptData &&
-		    _config.recoveryPolicy == FreshRecoveryPolicy::QuarantineFailedModels) {
+		if (!loadResult && _config.recoveryPolicy != FreshRecoveryPolicy::Strict &&
+		    (loadResult.status == FreshStatus::CorruptData || (recoverJournalIO && unreadableJournal()))) {
 			// Reserve the registry entry and immutable storage ID. An incomplete
 			// prefix must never become a writable baseline or a backup source.
 			state->quarantined = true;
@@ -844,6 +860,7 @@ FreshResult Fresh::readManifest() {
 			state->streamEntries.clear();
 			loadStatus = FreshLoadStatus::Quarantined;
 		}
+		_models.emplace(state->name, state);
 		info.status = loadStatus;
 		info.degraded = loadStatus != FreshLoadStatus::LoadedOk;
 		info.message = loadResult.message;
