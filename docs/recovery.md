@@ -28,8 +28,16 @@ for (const auto &load : diagnostics.modelLoads) {
 if (!started) return;
 ```
 
-Quarantine isolates model corruption when the manifest can still identify the
-model. Mount failures, unreadable manifests and resource failures can still
+`QuarantineFailedModels` isolates model corruption when the manifest can still
+identify the model. A filesystem error reading a journal still blocks startup.
+
+Use `FreshRecoveryPolicy::QuarantineFailedModelsAndUnreadableJournals` to also
+handle journal read errors. If the snapshot loads and journal replay reports
+`FileSystemError`, Fresh retries the model once from a clean state. If the same
+error persists after a successful snapshot load, Fresh quarantines the model
+and preserves its files. The next open attempts to load it again.
+
+Mount failures, unreadable manifests and resource failures can still
 prevent startup. Decide which unavailable models require the application to
 stay in recovery mode. In particular, avoid seeding defaults or activating
 hardware that depends on missing configuration.

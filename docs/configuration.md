@@ -48,7 +48,7 @@ FreshInitResult result = db.init(
 | `maxJournalRecordBytes` | `32 KiB` | Maximum serialized journal record. |
 | `maxSnapshotBytes` | `256 KiB` | Maximum aggregate document payload in a model checkpoint. |
 | `maxJournalBytes` | `1 MiB` | Per-model journal budget before requiring compaction. |
-| `recoveryPolicy` | `Strict` | Opt into `QuarantineFailedModels` for selective startup. |
+| `recoveryPolicy` | `Strict` | Choose a [startup policy](recovery.md#choose-a-startup-policy) to isolate corrupt models or also retry unreadable journals. |
 
 `FreshConfig` deliberately contains no filesystem type, partition label, mount path, SD pins, bus ownership, or formatting policy.
 
