@@ -162,7 +162,8 @@ FreshResult Fresh::validateConfig(const FreshConfig &config) const {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "sync task core is out of range");
 	}
 	if (config.recoveryPolicy != FreshRecoveryPolicy::Strict &&
-	    config.recoveryPolicy != FreshRecoveryPolicy::QuarantineFailedModels) {
+	    config.recoveryPolicy != FreshRecoveryPolicy::QuarantineFailedModels &&
+	    config.recoveryPolicy != FreshRecoveryPolicy::QuarantineFailedModelsAndUnreadableJournals) {
 		return FreshResult::failure(FreshStatus::InvalidArgument, "invalid recovery policy");
 	}
 	if (config.compressionType != FreshCompressionType::MessagePack) {
