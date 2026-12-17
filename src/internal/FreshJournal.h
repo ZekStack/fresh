@@ -70,11 +70,13 @@ struct Reader {
 	FreshFile &file;
 	size_t remaining;
 	size_t taken = 0;
+	int received = 0;
 
 	bool read(uint8_t *out, size_t length) {
 		taken = std::min(length, remaining);
 		remaining -= taken;
-		return (taken == 0 || file.read(out, taken) == static_cast<int>(taken)) && file.error() == 0;
+		received = taken == 0 ? 0 : file.read(out, taken);
+		return received == static_cast<int>(taken) && file.error() == 0;
 	}
 };
 

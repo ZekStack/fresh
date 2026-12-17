@@ -48,9 +48,9 @@ class FreshVFSFileBackend final : public FreshFileBackend {
 		if (_file == nullptr || buffer == nullptr) return -1;
 		if (length == 0) return 0;
 		const size_t readBytes = fread(buffer, 1, length, _file);
-		if (readBytes == 0 && ferror(_file)) {
-			_lastError = errno;
-			return -1;
+		if (ferror(_file)) {
+			_lastError = errno == 0 ? EIO : errno;
+			if (readBytes == 0) return -1;
 		}
 		return readBytes > static_cast<size_t>(INT_MAX) ? INT_MAX : static_cast<int>(readBytes);
 	}
