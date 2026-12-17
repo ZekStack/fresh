@@ -1054,10 +1054,14 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state, 
 	if (!opened) return opened;
 	const size_t length = file.size();
 	FreshJournal::Reader input{file, length};
-	const auto readFailure = [] {
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to read journal");
+	const auto readFailure = [&](const char *part) {
+		const std::string message = std::string("journal ") + part + " read failed at " +
+		    std::to_string(length - input.remaining - input.taken) + "/" + std::to_string(length) +
+		    " (requested=" + std::to_string(input.taken) + ", read=" + std::to_string(input.received) +
+		    ", errno=" + std::to_string(file.error()) + ")";
+		return FreshResult::failure(FreshStatus::FileSystemError, message.c_str());
 	};
-	if (file.error()) return readFailure();
+	if (file.error()) return readFailure("initial");
 	uint64_t previous = 0;
 	bool incomplete = false;
 	bool cleanup = false;
@@ -1066,7 +1070,7 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state, 
 	while (input.remaining > 0) {
 		const size_t offset = length - input.remaining;
 		uint8_t header[FreshJournal::PageSize] = {};
-		if (!input.read(header, sizeof(header))) return readFailure();
+		if (!input.read(header, sizeof(header))) return readFailure("page header");
 		const uint8_t count = header[7];
 		uint8_t expected[FreshJournal::PageSize];
 		uint32_t pageCRC = FreshJournal::pageHeader(expected, state->storageId, offset, count);
@@ -1088,7 +1092,7 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state, 
 		for (uint8_t index = 0; index < count; ++index) {
 			FreshPendingRecord &record = page[index];
 			uint8_t frame[FreshJournalHeaderSize] = {};
-			if (!input.read(frame, sizeof(frame))) return readFailure();
+			if (!input.read(frame, sizeof(frame))) return readFailure("record header");
 			const uint32_t size = FreshJournal::get32(frame + 4);
 			const uint32_t payloadCRC = FreshJournal::get32(frame + 8);
 			if (input.taken >= 4 &&
@@ -1113,7 +1117,7 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state, 
 			    FreshAllocationCategory::JournalPayload
 			);
 			if (!allocation) return allocation;
-			if (!input.read(payload.data(), size)) return readFailure();
+			if (!input.read(payload.data(), size)) return readFailure("payload");
 			if (input.taken < size) {
 				if (FreshJournal::containsCommit(payload)) {
 					return FreshResult::failure(FreshStatus::CorruptData, "commit inside short journal record");
@@ -1139,7 +1143,7 @@ FreshResult Fresh::loadJournal(const std::shared_ptr<FreshModel::State> &state, 
 
 		uint8_t marker[FreshJournal::CommitSize];
 		FreshJournal::commitMarker(expected, pageCRC);
-		if (!input.read(marker, sizeof(marker))) return readFailure();
+		if (!input.read(marker, sizeof(marker))) return readFailure("commit marker");
 		if (memcmp(marker, expected, input.taken) != 0) {
 			return FreshResult::failure(FreshStatus::CorruptData, "invalid journal commit marker");
 		}
