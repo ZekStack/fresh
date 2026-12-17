@@ -1,4 +1,5 @@
 #include <Fresh.h>
+#include <FreshFile.h>
 #include <FreshRestoreTesting.h>
 #include <map>
 #include <internal/FreshInternal.h>

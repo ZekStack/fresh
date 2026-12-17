@@ -47,9 +47,9 @@ inline void testUnreadableJournal(const std::string &path) {
     auto healthy = db.createModel("Healthy");
     ok(affected, "create affected model");
     ok(healthy, "create healthy model");
-    ok(db.forceSync(), "persist initial snapshots");
+    ok(db.flush(), "persist initial snapshots");
     createRecord(affected.model, "committed");
-    ok(db.forceSync(), "persist committed journal record");
+    ok(db.flush(), "persist committed journal record");
     ok(db.deinit({.sync = false}), "close journal fault fixture");
 
     std::string journal;
