@@ -1,5 +1,96 @@
 #pragma once
 
+inline void testUnreadableJournal(const std::string &path) {
+    namespace fs = std::filesystem;
+    struct FaultFile : FreshFileBackend {
+        explicit FaultFile(std::unique_ptr<FreshFileBackend> file) : file(std::move(file)) {}
+        bool isOpen() const override { return file->isOpen(); }
+        int available() override { return file->available(); }
+        int read() override { return file->read(); }
+        int read(uint8_t *buffer, size_t size) override {
+            if (file->position() == 0) return file->read(buffer, size);
+            readFailed = true;
+            return -1;
+        }
+        int peek() override { return file->peek(); }
+        size_t write(uint8_t byte) override { return file->write(byte); }
+        size_t write(const uint8_t *buffer, size_t size) override { return file->write(buffer, size); }
+        bool seek(size_t position) override { return file->seek(position); }
+        size_t position() const override { return file->position(); }
+        size_t size() const override { return file->size(); }
+        FreshResult sync() override { return file->sync(); }
+        FreshResult close() override { return file->close(); }
+        int error() const override { return readFailed ? EIO : file->error(); }
+        std::unique_ptr<FreshFileBackend> file;
+        bool readFailed = false;
+    };
+    struct FaultStorage : HostStorage {
+        FaultStorage(const std::string &path, std::string journal, size_t &failures)
+            : HostStorage(path), journal(std::move(journal)), failures(failures) {}
+        FreshResult openBackend(const char *logicalPath, FreshOpenMode mode,
+                                std::unique_ptr<FreshFileBackend> &backend) override {
+            FreshResult result = HostStorage::openBackend(logicalPath, mode, backend);
+            if (result && mode == FreshOpenMode::Read && logicalPath == journal && failures > 0) {
+                --failures;
+                backend = std::make_unique<FaultFile>(std::move(backend));
+            }
+            return result;
+        }
+        std::string journal;
+        size_t &failures;
+    };
+
+    Fresh db;
+    auto config = testConfig();
+    ok(db.init("/db", config, std::make_unique<HostStorage>(path)), "init journal fault fixture");
+    auto affected = db.createModel("Affected");
+    auto healthy = db.createModel("Healthy");
+    ok(affected, "create affected model");
+    ok(healthy, "create healthy model");
+    ok(db.forceSync(), "persist initial snapshots");
+    createRecord(affected.model, "committed");
+    ok(db.forceSync(), "persist committed journal record");
+    ok(db.deinit({.sync = false}), "close journal fault fixture");
+
+    std::string journal;
+    for (const auto &entry : fs::directory_iterator(fs::path(path) / "db/models")) {
+        const auto candidate = entry.path() / FreshJournalFile;
+        if (fs::exists(candidate) && fs::file_size(candidate) > 0)
+            journal = "/" + fs::relative(candidate, path).string();
+    }
+    check(!journal.empty(), "expected a committed journal");
+    size_t failures = 1;
+    auto open = [&] { return db.init("/db", config, std::make_unique<FaultStorage>(path, journal, failures)); };
+    config.recoveryPolicy = FreshRecoveryPolicy::QuarantineFailedModels;
+    check(open().status == FreshStatus::FileSystemError && failures == 0, "existing policy changed");
+    config.recoveryPolicy = FreshRecoveryPolicy::QuarantineFailedModelsAndUnreadableJournals;
+    failures = 1;
+    ok(open(), "retry transient journal failure");
+    ok(db.model("Affected").findById("committed"), "retry must replay committed record");
+    ok(db.deinit({.sync = false}), "close after transient failure");
+
+    failures = 2;
+    ok(open(), "quarantine persistent journal failure");
+    check(failures == 0 && !db.model("Affected") && !db.createModel("Affected"),
+          "unreadable journal must keep its model reserved");
+    bool quarantined = false;
+    for (const auto &info : db.diagnostics().modelLoads)
+        if (info.modelName == "Affected")
+            quarantined = info.status == FreshLoadStatus::Quarantined &&
+                info.snapshotStatus == FreshStatus::Ok && info.journalStatus == FreshStatus::FileSystemError &&
+                info.journalMessage.find("record header read failed") != std::string::npos &&
+                info.journalMessage.find("errno=" + std::to_string(EIO)) != std::string::npos;
+    check(quarantined, "missing journal I/O diagnosis");
+    auto survivingModel = db.model("Healthy");
+    createRecord(survivingModel, "healthy-write");
+    ok(db.forceSync(), "persist unaffected model");
+    ok(db.deinit({.sync = false}), "close with quarantine");
+    ok(open(), "reopen when journal is readable");
+    ok(db.model("Affected").findById("committed"), "quarantine lost a committed record");
+    ok(db.model("Healthy").findById("healthy-write"), "quarantine lost an unrelated write");
+    ok(db.deinit({.sync = false}), "close recovered database");
+}
+
 inline std::vector<uint8_t> captureSelectedBackup(Fresh &db, const FreshBackupOptions &selected) {
     FreshBackupEstimate estimate;
     ok(db.estimateBackup(selected, estimate), "estimate healthy backup");

@@ -91,6 +91,9 @@ enum class FreshLoadStatus : uint8_t {
 enum class FreshRecoveryPolicy : uint8_t {
 	Strict,
 	QuarantineFailedModels,
+	// Also retry a model once when its snapshot loads but journal I/O fails.
+	// If it still cannot be read, preserve the model and its files in quarantine.
+	QuarantineFailedModelsAndUnreadableJournals,
 };
 
 enum class FreshTaskStackConstraint : uint8_t {

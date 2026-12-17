@@ -6,6 +6,7 @@
 #include <internal/FreshPersistenceTesting.h>
 
 #include <chrono>
+#include <cerrno>
 #include <condition_variable>
 #include <future>
 #include <cstring>
@@ -785,6 +786,7 @@ int main(int argc, char **argv) {
         testJournalPageSync((root / "page-sync").string());
         testFailedInitDiagnostics((root / "diagnostics").string());
         testQuarantineCases((root / "quarantine").string());
+        testUnreadableJournal((root / "unreadable-journal").string());
         testQuarantineDiscardCleanup((root / "quarantine-cleanup").string());
         testProtectedQuarantineRestore((root / "log-restore").string());
         testJournalCrashCases((root / "journal-crash").string());
