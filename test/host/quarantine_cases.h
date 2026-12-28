@@ -560,3 +560,114 @@ inline void testProtectedQuarantineRestore(const std::string &path) {
           "postcommit reset lost committed restore");
     ok(db.deinit({.sync = false}), "close after verification");
 }
+
+inline void testUnreadableDurableSlotFallback(const std::string &path) {
+    namespace fs = std::filesystem;
+    struct FailingSlotFile final : FreshFileBackend {
+        explicit FailingSlotFile(std::unique_ptr<FreshFileBackend> file, int err)
+            : file(std::move(file)), err(err) {}
+        bool isOpen() const override { return file->isOpen(); }
+        int available() override { return file->available(); }
+        int read() override {
+            failed = true;
+            return -1;
+        }
+        int read(uint8_t *, size_t) override {
+            failed = true;
+            return -1;
+        }
+        int peek() override { return file->peek(); }
+        size_t write(uint8_t byte) override { return file->write(byte); }
+        size_t write(const uint8_t *buffer, size_t size) override { return file->write(buffer, size); }
+        bool seek(size_t position) override { return file->seek(position); }
+        size_t position() const override { return file->position(); }
+        size_t size() const override { return file->size(); }
+        FreshResult sync() override { return file->sync(); }
+        FreshResult close() override { return file->close(); }
+        int error() const override { return failed ? err : file->error(); }
+        std::unique_ptr<FreshFileBackend> file;
+        int err;
+        bool failed = false;
+    };
+    struct SlotFaultStorage final : HostStorage {
+        SlotFaultStorage(const std::string &root, std::string target, size_t &failures, int err)
+            : HostStorage(root), target(std::move(target)), failures(failures), err(err) {}
+        FreshResult openBackend(const char *logicalPath, FreshOpenMode mode,
+                                std::unique_ptr<FreshFileBackend> &backend) override {
+            FreshResult result = HostStorage::openBackend(logicalPath, mode, backend);
+            if (result && mode == FreshOpenMode::Read && logicalPath == target && failures > 0) {
+                --failures;
+                backend = std::make_unique<FailingSlotFile>(std::move(backend), err);
+            }
+            return result;
+        }
+        std::string target;
+        size_t &failures;
+        int err;
+    };
+
+    Fresh db;
+    auto config = testConfig();
+    ok(db.init("/db", config, std::make_unique<HostStorage>(path)), "init slot fallback fixture");
+    auto model = db.createModel("Settings");
+    ok(model, "create settings model");
+    createRecord(model.model, "kept");
+    ok(db.forceSync(), "persist mirrored manifest and snapshot slots");
+    ok(db.deinit({.sync = false}), "close slot fallback fixture");
+
+    ok(db.init("/db", config, std::make_unique<HostStorage>(path)), "reopen to inspect storage id");
+    std::string storageId;
+    for (const auto &load : db.diagnostics().modelLoads) {
+        if (load.modelName == "Settings") storageId = load.storageId;
+    }
+    check(!storageId.empty(), "missing Settings storage id");
+    ok(db.deinit({.sync = false}), "close after reading storage id");
+
+    const std::string manifestA = "/db/manifest.a.msgpack";
+    const std::string snapshotA = "/db/models/" + storageId + "/snapshot.a.msgpack";
+
+    // 1. Transient FileSystemError on manifest slot A retries once and loads cleanly.
+    size_t failures = 1;
+    ok(db.init("/db", config, std::make_unique<SlotFaultStorage>(path, manifestA, failures, EBADMSG)),
+       "retry transient manifest slot I/O error");
+    check(failures == 0 && db.diagnostics().degradedModelCount == 0 && db.model("Settings").findById("kept"),
+          "transient manifest slot retry did not preserve clean load");
+    ok(db.deinit({.sync = false}), "close after transient manifest retry");
+
+    // 2. Persistent FileSystemError on manifest slot A falls back to intact slot B.
+    failures = 2;
+    ok(db.init("/db", config, std::make_unique<SlotFaultStorage>(path, manifestA, failures, EBADMSG)),
+       "fallback to manifest slot B on slot A I/O error");
+    check(failures == 0 && db.model("Settings").findById("kept"),
+          "manifest slot B fallback did not restore model");
+    ok(db.deinit({.sync = false}), "close after manifest slot fallback");
+
+    // 3. Persistent FileSystemError on snapshot slot A falls back to intact slot B
+    //    and marks the model for snapshot healing.
+    failures = 2;
+    ok(db.init("/db", config, std::make_unique<SlotFaultStorage>(path, snapshotA, failures, EBADMSG)),
+       "fallback to snapshot slot B on slot A I/O error");
+    check(failures == 0 && db.model("Settings").findById("kept"),
+          "snapshot slot B fallback did not restore document");
+    bool recoveredSnapshot = false;
+    for (const auto &load : db.diagnostics().modelLoads) {
+        if (load.modelName == "Settings" && load.status == FreshLoadStatus::LoadedWithCorruptSnapshot) {
+            recoveredSnapshot = true;
+        }
+    }
+    check(recoveredSnapshot, "snapshot slot fallback did not report LoadedWithCorruptSnapshot");
+    ok(db.forceSync(), "forceSync heals snapshot slots after slot fallback");
+    ok(db.deinit({.sync = false}), "close after snapshot slot fallback");
+
+    // 4. When slot A has FileSystemError and slot B is corrupt, report FileSystemError
+    //    with errno detail rather than masking it as CorruptData.
+    const fs::path snapshotBPath = fs::path(path) / "db" / "models" / storageId / "snapshot.b.msgpack";
+    std::ofstream(snapshotBPath, std::ios::binary) << "corrupt";
+    failures = 2;
+    const FreshResult failed = db.init(
+        "/db", config, std::make_unique<SlotFaultStorage>(path, snapshotA, failures, EIO)
+    );
+    check(!failed && failed.status == FreshStatus::FileSystemError &&
+          failed.message.find("errno=" + std::to_string(EIO)) != std::string::npos,
+          "expected FileSystemError with errno detail when neither slot is readable: " + failed.message);
+}
