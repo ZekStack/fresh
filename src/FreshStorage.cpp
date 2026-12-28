@@ -188,7 +188,11 @@ FreshResult FreshReadSlotFile(
 	                      FreshReadU64(file, slotGeneration) && FreshReadU32(file, payloadSize) &&
 	                      FreshReadU32(file, expectedChecksum);
 	if (file.error() || (!headerOk && file.size() >= FreshSlotHeaderSize)) {
-		return FreshResult::failure(FreshStatus::FileSystemError, "failed to read durable slot header");
+		const int err = file.error();
+		file.close();
+		std::string message = "failed to read durable slot header";
+		if (err != 0) message += " (errno=" + std::to_string(err) + ")";
+		return FreshResult::failure(FreshStatus::FileSystemError, message.c_str());
 	}
 	if (!headerOk || magic != FreshSlotMagic || version != FreshSlotVersion || !slotGeneration || payloadSize == 0 ||
 	    payloadSize > FreshMaxPersistedPayloadBytes || payloadSize > maxPayloadBytes ||
@@ -209,9 +213,12 @@ FreshResult FreshReadSlotFile(
 		return allocation;
 	}
 	const int read = file.read(bytes.data(), bytes.size());
+	const int readErr = file.error();
 	file.close();
-	if (read != static_cast<int>(bytes.size())) {
-		return FreshResult::failure(FreshStatus::FileSystemError, "short durable slot read");
+	if (read != static_cast<int>(bytes.size()) || readErr != 0) {
+		std::string message = "short durable slot read";
+		if (readErr != 0) message += " (errno=" + std::to_string(readErr) + ")";
+		return FreshResult::failure(FreshStatus::FileSystemError, message.c_str());
 	}
 	if (FreshSlotCRC(slotGeneration, bytes.data(), bytes.size()) != expectedChecksum) {
 		return FreshResult::failure(FreshStatus::CorruptData, "durable slot checksum mismatch");
@@ -264,13 +271,23 @@ FreshSlotReadResult readDurableSlot(
 		JsonDocument candidate(&FreshJsonAllocator());
 		uint64_t candidateGeneration = 0;
 		FreshResult readResult = FreshReadSlotFile(path, candidate, candidateGeneration, maxPayloadBytes);
+		if (!readResult && readResult.status == FreshStatus::FileSystemError) {
+			candidate.clear();
+			candidateGeneration = 0;
+			readResult = FreshReadSlotFile(path, candidate, candidateGeneration, maxPayloadBytes);
+		}
 		if (!readResult) {
-			if (readResult.status != FreshStatus::CorruptData) {
+			if (readResult.status != FreshStatus::CorruptData &&
+			    readResult.status != FreshStatus::FileSystemError) {
 				result.missing = false;
 				result.result = readResult;
 				return result;
 			}
-			lastFailure = readResult;
+			// Preserve an I/O failure if neither slot can be loaded.
+			if (lastFailure.status != FreshStatus::FileSystemError ||
+			    readResult.status == FreshStatus::FileSystemError) {
+				lastFailure = readResult;
+			}
 			result.hadCorruptSlot = true;
 			continue;
 		}

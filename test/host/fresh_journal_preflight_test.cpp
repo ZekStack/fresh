@@ -788,6 +788,7 @@ int main(int argc, char **argv) {
         testFailedInitDiagnostics((root / "diagnostics").string());
         testQuarantineCases((root / "quarantine").string());
         testUnreadableJournal((root / "unreadable-journal").string());
+        testUnreadableDurableSlotFallback((root / "slot-fallback").string());
         testQuarantineDiscardCleanup((root / "quarantine-cleanup").string());
         testProtectedQuarantineRestore((root / "log-restore").string());
         testJournalCrashCases((root / "journal-crash").string());
